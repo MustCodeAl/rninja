@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-28
+
+### Fixed
+- Release workflow builds and publishes GitHub release tarballs on forks without blocking on upstream crates.io OIDC publishing.
+
 ## [0.1.4] - 2026-12-28
 
 ### Added

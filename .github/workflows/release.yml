@@ -9,9 +9,10 @@ permissions:
   contents: read
 
 jobs:
-  # Publish to crates.io via OIDC Trusted Publishing
+  # Publish to crates.io via OIDC Trusted Publishing (upstream only)
   publish-cargo:
     name: Publish to Cargo
+    if: github.repository == 'neul-labs/rninja'
     runs-on: ubuntu-latest
     environment: crates-io
     permissions:
@@ -52,7 +53,6 @@ jobs:
   # Build and create GitHub release with binaries
   build-release:
     name: Build & Release
-    needs: publish-cargo
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
