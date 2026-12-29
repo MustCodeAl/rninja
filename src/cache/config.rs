@@ -14,8 +14,7 @@ pub enum CacheMode {
 }
 
 impl CacheMode {
-    #[allow(clippy::should_implement_trait)]
-    pub fn from_str(s: &str) -> Option<Self> {
+    pub fn parse(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
             "local" => Some(CacheMode::Local),
             "remote" => Some(CacheMode::Remote),
@@ -38,8 +37,7 @@ pub enum PushPolicy {
 }
 
 impl PushPolicy {
-    #[allow(clippy::should_implement_trait)]
-    pub fn from_str(s: &str) -> Option<Self> {
+    pub fn parse(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
             "never" => Some(PushPolicy::Never),
             "on_success" | "onsuccess" => Some(PushPolicy::OnSuccess),
@@ -62,8 +60,7 @@ pub enum PullPolicy {
 }
 
 impl PullPolicy {
-    #[allow(clippy::should_implement_trait)]
-    pub fn from_str(s: &str) -> Option<Self> {
+    pub fn parse(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
             "always" => Some(PullPolicy::Always),
             "on_miss" | "onmiss" => Some(PullPolicy::OnMiss),
@@ -141,13 +138,13 @@ impl RemoteCacheConfig {
         }
 
         if let Some(val) = get_env("RNINJA_CACHE_PUSH_POLICY") {
-            if let Some(policy) = PushPolicy::from_str(&val) {
+            if let Some(policy) = PushPolicy::parse(&val) {
                 config.push_policy = policy;
             }
         }
 
         if let Some(val) = get_env("RNINJA_CACHE_PULL_POLICY") {
-            if let Some(policy) = PullPolicy::from_str(&val) {
+            if let Some(policy) = PullPolicy::parse(&val) {
                 config.pull_policy = policy;
             }
         }
@@ -261,7 +258,7 @@ impl CacheConfig {
 
         // RNINJA_CACHE_MODE - cache mode (local, remote, auto)
         if let Some(val) = get_env("RNINJA_CACHE_MODE") {
-            if let Some(mode) = CacheMode::from_str(&val) {
+            if let Some(mode) = CacheMode::parse(&val) {
                 config.mode = mode;
             }
         }

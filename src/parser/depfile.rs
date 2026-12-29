@@ -6,6 +6,11 @@ use std::io;
 ///
 /// Format: target: dep1 dep2 dep3 \
 ///                 dep4 dep5
+///
+/// # Errors
+///
+/// Returns an [`io::Error`] if the file cannot be read or does not contain a
+/// `:` separating the target from its dependencies.
 pub fn parse(path: &str) -> io::Result<DepfileResult> {
     let content = fs::read_to_string(path)?;
     parse_content(&content)
@@ -20,7 +25,7 @@ pub struct DepfileResult {
     pub deps: HashSet<String>,
 }
 
-fn parse_content(content: &str) -> io::Result<DepfileResult> {
+pub(crate) fn parse_content(content: &str) -> io::Result<DepfileResult> {
     let mut result = DepfileResult::default();
 
     // Join continuation lines

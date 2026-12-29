@@ -24,7 +24,7 @@ const CONNECT_RETRY_INTERVAL_MS: u64 = 100;
 /// Client for communicating with the rninja daemon
 pub struct DaemonClient {
     socket_path: PathBuf,
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "reserved for persistent daemon socket reuse")]
     socket: Option<nng::Socket>,
 }
 

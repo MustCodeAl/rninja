@@ -1,20 +1,6 @@
-use thiserror::Error;
+//! Core error types for parsing, graph construction, execution, and caching.
 
-// ============================================================================
-// Error Handling Strategy
-// ============================================================================
-// This module defines the error types used throughout rninja.
-//
-// Design principles:
-// 1. **ParseError**, **GraphError**: Specific errors for parsing and graph building
-// 2. **ExecError**: Errors from build execution (command failures, spawn errors)
-// 3. **CacheError**: Errors from cache operations (I/O, database, serialization)
-//
-// Error conversions:
-// - CacheError can be converted to ExecError via From (for build context)
-// - anyhow::Error can be converted to CacheError for external error handling
-// - This allows flexibility while maintaining type safety for core operations
-// ============================================================================
+use thiserror::Error;
 
 #[derive(Error, Debug)]
 pub enum ParseError {
@@ -47,6 +33,54 @@ pub enum GraphError {
 
     #[error("{0}")]
     InvalidBinding(&'static str),
+
+    #[error("dyndep '{dyndep}' is not an input of build edge for '{output}'")]
+    DyndepNotAnInput { dyndep: String, output: String },
+}
+
+/// Errors produced while reading or parsing a Ninja 1.10 `dyndep` file.
+#[derive(Error, Debug)]
+pub enum DyndepError {
+    /// Failed to read the dyndep file from disk.
+    #[error("failed to read dyndep file '{path}': {source}")]
+    Io {
+        /// Path of the dyndep file.
+        path: String,
+        /// Underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// Required `ninja_dyndep_version` declaration was missing.
+    #[error("dyndep file '{path}': missing 'ninja_dyndep_version' declaration")]
+    MissingVersion {
+        /// Path of the dyndep file.
+        path: String,
+    },
+
+    /// Unsupported or malformed `ninja_dyndep_version` value.
+    #[error(
+        "dyndep file '{path}' line {line}: unsupported ninja_dyndep_version '{version}' (expected 1 or 1.0)"
+    )]
+    UnsupportedVersion {
+        /// Path of the dyndep file.
+        path: String,
+        /// 1-based line number of the version declaration.
+        line: usize,
+        /// Raw version text found in the file.
+        version: String,
+    },
+
+    /// Syntax or semantic error inside a dyndep file.
+    #[error("dyndep file '{path}' line {line}: {message}")]
+    Syntax {
+        /// Path of the dyndep file.
+        path: String,
+        /// 1-based line number where the error occurred.
+        line: usize,
+        /// Human-readable description of the syntax error.
+        message: String,
+    },
 }
 
 #[derive(Error, Debug)]
@@ -65,6 +99,12 @@ pub enum ExecError {
 
     #[error("build stopped: {0} targets failed")]
     BuildFailed(usize),
+
+    #[error("dyndep error: {0}")]
+    Dyndep(#[from] DyndepError),
+
+    #[error("dependency cycle detected involving '{target}'")]
+    Cycle { target: String },
 }
 
 /// Errors that can occur during cache operations.

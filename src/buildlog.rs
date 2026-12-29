@@ -2,7 +2,7 @@
 //!
 //! This implements ninja's .ninja_log format for compatibility.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -26,6 +26,7 @@ pub struct LogEntry {
 }
 
 /// Build log for fast up-to-date checking
+#[derive(Debug)]
 pub struct BuildLog {
     path: PathBuf,
     entries: HashMap<String, LogEntry>,
@@ -93,17 +94,29 @@ impl BuildLog {
         }
     }
 
-    /// Record a build
+    /// Record a build using the output's current on-disk mtime.
     pub fn record(&mut self, output: &str, command_hash: u64, start_ms: u64, end_ms: u64) {
         let mtime_ns = get_mtime_ns(Path::new(output)).unwrap_or(0);
+        self.record_with_mtime(output, command_hash, start_ms, end_ms, mtime_ns);
+    }
 
+    /// Record a build with an explicit mtime (used by `restat = 1` edges so
+    /// unchanged outputs do not re-trigger rebuilds on subsequent runs).
+    pub fn record_with_mtime(
+        &mut self,
+        output: &str,
+        command_hash: u64,
+        start_ms: u64,
+        end_ms: u64,
+        mtime_ns: u64,
+    ) {
         self.entries.insert(
-            output.to_string(),
+            output.to_owned(),
             LogEntry {
                 start_time_ms: start_ms,
                 end_time_ms: end_ms,
                 mtime_ns,
-                output: output.to_string(),
+                output: output.to_owned(),
                 command_hash,
             },
         );
@@ -120,7 +133,11 @@ impl BuildLog {
         self.entries.get(output).map(|e| e.command_hash)
     }
 
-    /// Save log to disk
+    /// Save log to disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`std::io::Error`] if `.ninja_log` cannot be opened or written.
     pub fn save(&self) -> std::io::Result<()> {
         if !self.dirty.load(Ordering::Relaxed) {
             return Ok(());
@@ -185,6 +202,7 @@ impl Drop for BuildLog {
 }
 
 /// Mtime cache for avoiding repeated stat() calls
+#[derive(Debug)]
 pub struct MtimeCache {
     cache: HashMap<PathBuf, Option<u64>>,
 }
@@ -304,53 +322,246 @@ pub fn quick_uptodate_check(
     log: &BuildLog,
     mtime_cache: &mut MtimeCache,
 ) -> bool {
-    // Get all nodes we'd need to build
+    // Get all nodes we'd need to build (including reachable `|@` validation targets)
     let order = match graph.topo_order(targets) {
         Ok(o) => o,
         Err(_) => return false,
     };
 
-    // Collect nodes to check (non-source, non-phony)
+    let mut seen_nodes: HashSet<&str> = HashSet::with_capacity(order.len());
+    let mut work_queue: VecDeque<&crate::graph::Node> = VecDeque::with_capacity(order.len());
     let mut nodes_to_check: Vec<(&str, &crate::graph::Node)> = Vec::with_capacity(order.len());
-    let mut total_paths = 0;
+    let mut dyndep_files: HashMap<String, crate::parser::dyndep::DyndepFile> = HashMap::new();
+    let mut dyndep_extra_output_owners: HashMap<String, String> = HashMap::new();
+    let mut node_bindings: HashMap<&str, crate::parser::dyndep::DyndepBinding> = HashMap::new();
+    let mut total_paths = 0usize;
 
-    for node in &order {
-        if !node.is_source && !node.is_phony {
-            nodes_to_check.push((node.path.as_str(), node));
-            total_paths += 1 + node.dirty_check_deps().len();
+    for node in order {
+        if seen_nodes.insert(node.path.as_str()) {
+            work_queue.push_back(node);
         }
+    }
+
+    while let Some(node) = work_queue.pop_front() {
+        if node.is_source || node.is_phony {
+            continue;
+        }
+
+        if let Some(ref dd_path) = node.dyndep {
+            if !dyndep_files.contains_key(dd_path) {
+                match crate::parser::dyndep::parse_file(Path::new(dd_path)) {
+                    Ok(parsed) => {
+                        for (owner, binding) in &parsed.bindings {
+                            for extra_out in &binding.extra_implicit_outputs {
+                                dyndep_extra_output_owners
+                                    .insert(extra_out.to_owned(), owner.to_owned());
+                            }
+                        }
+                        dyndep_files.insert(dd_path.to_owned(), parsed);
+                    }
+                    Err(_) => return false,
+                }
+            }
+            if let Some(parsed) = dyndep_files.get(dd_path) {
+                let outputs = node.edge_outputs();
+                if let Some(binding) = parsed.binding_for_outputs(&outputs) {
+                    for extra_in in &binding.extra_implicit_inputs {
+                        let target_to_visit: Option<&str> = if graph.get_node(extra_in).is_some() {
+                            Some(extra_in.as_str())
+                        } else {
+                            dyndep_extra_output_owners
+                                .get(extra_in)
+                                .map(String::as_str)
+                                .filter(|owner| graph.get_node(owner).is_some())
+                        };
+                        if let Some(target_name) = target_to_visit {
+                            let sub_order = match graph.topo_order(&[target_name]) {
+                                Ok(o) => o,
+                                Err(_) => return false,
+                            };
+                            for sub_node in sub_order {
+                                if seen_nodes.insert(sub_node.path.as_str()) {
+                                    work_queue.push_back(sub_node);
+                                }
+                            }
+                        }
+                    }
+                    total_paths +=
+                        binding.extra_implicit_inputs.len() + binding.extra_implicit_outputs.len();
+                    for out in outputs {
+                        node_bindings.insert(out, binding.clone());
+                    }
+                }
+            }
+        }
+
+        total_paths += node.edge_outputs().len() + node.dirty_check_deps().len();
+        nodes_to_check.push((node.path.as_str(), node));
+    }
+
+    if !node_bindings.is_empty() && has_dynamic_cycle(graph, &nodes_to_check, &node_bindings) {
+        return false;
     }
 
     // Use parallel stat() for large builds (> 2000 paths), sequential otherwise
     if total_paths > 2000 {
-        quick_uptodate_check_parallel(nodes_to_check, log)
+        quick_uptodate_check_parallel(&nodes_to_check, &node_bindings, log)
     } else {
-        quick_uptodate_check_sequential(nodes_to_check, log, mtime_cache)
+        quick_uptodate_check_sequential(&nodes_to_check, &node_bindings, log, mtime_cache)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RestatCheck {
+    Disabled,
+    Enabled,
+}
+
+fn effective_output_mtime(
+    output: &str,
+    disk_mtime: u64,
+    restat: RestatCheck,
+    command_hash: u64,
+    log: &BuildLog,
+) -> u64 {
+    if restat == RestatCheck::Enabled && log.get_command_hash(output) == Some(command_hash) {
+        if let Some(logged_mtime) = log.get_mtime(output) {
+            return disk_mtime.max(logged_mtime);
+        }
+    }
+    disk_mtime
+}
+
+fn has_dynamic_cycle<'a>(
+    graph: &'a crate::graph::Graph,
+    nodes: &[(&'a str, &'a crate::graph::Node)],
+    node_bindings: &'a HashMap<&'a str, crate::parser::dyndep::DyndepBinding>,
+) -> bool {
+    fn visit<'a>(
+        raw_path: &'a str,
+        graph: &'a crate::graph::Graph,
+        node_bindings: &'a HashMap<&'a str, crate::parser::dyndep::DyndepBinding>,
+        dynamic_producers: &HashMap<&'a str, &'a str>,
+        visited: &mut HashSet<&'a str>,
+        in_stack: &mut HashSet<&'a str>,
+    ) -> bool {
+        let path = dynamic_producers.get(raw_path).copied().unwrap_or(raw_path);
+        if visited.contains(path) {
+            return false;
+        }
+        if !in_stack.insert(path) {
+            return true;
+        }
+        if let Some(node) = graph.get_node(path) {
+            for dep in &node.deps {
+                if visit(
+                    dep.as_str(),
+                    graph,
+                    node_bindings,
+                    dynamic_producers,
+                    visited,
+                    in_stack,
+                ) {
+                    return true;
+                }
+            }
+        }
+        if let Some(binding) = node_bindings.get(path) {
+            for dep in &binding.extra_implicit_inputs {
+                if visit(
+                    dep.as_str(),
+                    graph,
+                    node_bindings,
+                    dynamic_producers,
+                    visited,
+                    in_stack,
+                ) {
+                    return true;
+                }
+            }
+        }
+        in_stack.remove(path);
+        visited.insert(path);
+        false
+    }
+
+    let mut dynamic_producers: HashMap<&'a str, &'a str> = HashMap::new();
+    for (&owner, binding) in node_bindings {
+        for extra_out in &binding.extra_implicit_outputs {
+            dynamic_producers.insert(extra_out.as_str(), owner);
+        }
+    }
+
+    let mut visited = HashSet::new();
+    let mut in_stack = HashSet::new();
+    for &(path, _) in nodes {
+        if visit(
+            path,
+            graph,
+            node_bindings,
+            &dynamic_producers,
+            &mut visited,
+            &mut in_stack,
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Sequential up-to-date check for smaller builds
 #[inline]
 fn quick_uptodate_check_sequential(
-    nodes_to_check: Vec<(&str, &crate::graph::Node)>,
+    nodes_to_check: &[(&str, &crate::graph::Node)],
+    node_bindings: &HashMap<&str, crate::parser::dyndep::DyndepBinding>,
     log: &BuildLog,
     mtime_cache: &mut MtimeCache,
 ) -> bool {
-    for (output, node) in nodes_to_check {
-        // Check output exists
-        let output_path = Path::new(output);
-        let output_mtime = match mtime_cache.get(output_path) {
-            Some(m) => m,
-            None => return false, // Output doesn't exist
+    for &(output, node) in nodes_to_check {
+        let binding = node_bindings.get(output);
+        let extra_outputs: &[String] = match binding {
+            Some(b) => b.extra_implicit_outputs.as_slice(),
+            None => &[],
         };
 
-        // Check command hash hasn't changed (uses pre-computed hash)
-        if node.command.is_some() {
-            if let Some(logged_hash) = log.get_command_hash(output) {
-                if logged_hash != node.command_hash {
-                    return false; // Command changed
-                }
-            }
+        let restat = if node.restat || binding.is_some_and(|b| b.restat) {
+            RestatCheck::Enabled
+        } else {
+            RestatCheck::Disabled
+        };
+
+        // Check all outputs exist and find the oldest effective output mtime
+        let mut oldest_output_mtime: Option<u64> = None;
+        for out in node
+            .edge_outputs()
+            .into_iter()
+            .chain(extra_outputs.iter().map(String::as_str))
+        {
+            let Some(disk_mtime) = mtime_cache.get(Path::new(out)) else {
+                return false;
+            };
+            let mtime = effective_output_mtime(out, disk_mtime, restat, node.command_hash, log);
+            oldest_output_mtime = Some(match oldest_output_mtime {
+                Some(prev) => prev.min(mtime),
+                None => mtime,
+            });
+        }
+        let Some(output_mtime) = oldest_output_mtime else {
+            return false;
+        };
+
+        // Check command hash hasn't changed across all edge outputs
+        if node.command.is_some()
+            && node
+                .edge_outputs()
+                .into_iter()
+                .chain(extra_outputs.iter().map(String::as_str))
+                .any(|out| {
+                    log.get_command_hash(out)
+                        .is_some_and(|logged| logged != node.command_hash)
+                })
+        {
+            return false;
         }
 
         // Check all inputs are older than output
@@ -363,14 +574,25 @@ fn quick_uptodate_check_sequential(
             }
         }
 
+        // Check dynamic implicit inputs from dyndep
+        if let Some(binding) = binding {
+            for dep in &binding.extra_implicit_inputs {
+                match mtime_cache.get(Path::new(dep.as_str())) {
+                    Some(dep_mtime) if dep_mtime > output_mtime => return false,
+                    None => return false,
+                    Some(_) => {}
+                }
+            }
+        }
+
         // Check discovered header dependencies from kept depfile if present
         if !node.depfile.is_empty() {
-            if let Ok(parsed) = crate::executor::depfile::parse(&node.depfile) {
+            if let Ok(parsed) = crate::parser::depfile::parse(&node.depfile) {
                 for dep in &parsed.deps {
                     match mtime_cache.get(Path::new(dep.as_str())) {
                         Some(dep_mtime) if dep_mtime > output_mtime => return false,
                         None => return false,
-                        _ => {}
+                        Some(_) => {}
                     }
                 }
             }
@@ -381,60 +603,113 @@ fn quick_uptodate_check_sequential(
 }
 
 /// Parallel up-to-date check for large builds
-fn quick_uptodate_check_parallel(
-    nodes_to_check: Vec<(&str, &crate::graph::Node)>,
+fn quick_uptodate_check_parallel<'a>(
+    nodes_to_check: &[(&'a str, &'a crate::graph::Node)],
+    node_bindings: &'a HashMap<&'a str, crate::parser::dyndep::DyndepBinding>,
     log: &BuildLog,
 ) -> bool {
     use rayon::prelude::*;
 
     // Collect all unique paths we need to stat
-    let mut all_paths: Vec<&str> = Vec::with_capacity(nodes_to_check.len() * 3);
-    for (output, node) in &nodes_to_check {
-        all_paths.push(*output);
+    let mut all_paths: Vec<&'a str> = Vec::with_capacity(nodes_to_check.len() * 3);
+    for &(output, node) in nodes_to_check {
+        for out in node.edge_outputs() {
+            all_paths.push(out);
+        }
         for dep in node.dirty_check_deps() {
             all_paths.push(dep.as_str());
+        }
+        if let Some(binding) = node_bindings.get(output) {
+            for out in &binding.extra_implicit_outputs {
+                all_paths.push(out.as_str());
+            }
+            for dep in &binding.extra_implicit_inputs {
+                all_paths.push(dep.as_str());
+            }
         }
     }
 
     // Parallel stat() all paths at once
-    let mtimes: HashMap<&str, Option<u64>> = all_paths
+    let mtimes: HashMap<&'a str, Option<u64>> = all_paths
         .par_iter()
         .map(|&path| (path, get_mtime_ns(Path::new(path))))
         .collect();
 
     // Now check each node using cached mtimes
-    for (output, node) in nodes_to_check {
-        // Check output exists
-        let output_mtime = match mtimes.get(output) {
-            Some(Some(m)) => *m,
-            _ => return false,
+    for &(output, node) in nodes_to_check {
+        let binding = node_bindings.get(output);
+        let extra_outputs: &[String] = match binding {
+            Some(b) => b.extra_implicit_outputs.as_slice(),
+            None => &[],
         };
 
-        // Check command hash hasn't changed
-        if node.command.is_some() {
-            if let Some(logged_hash) = log.get_command_hash(output) {
-                if logged_hash != node.command_hash {
+        let restat = if node.restat || binding.is_some_and(|b| b.restat) {
+            RestatCheck::Enabled
+        } else {
+            RestatCheck::Disabled
+        };
+
+        // Check all outputs exist and find the oldest effective output mtime
+        let mut oldest_output_mtime: Option<u64> = None;
+        for out in node
+            .edge_outputs()
+            .into_iter()
+            .chain(extra_outputs.iter().map(String::as_str))
+        {
+            let Some(disk_mtime) = mtimes.get(out).copied().flatten() else {
+                return false;
+            };
+            let mtime = effective_output_mtime(out, disk_mtime, restat, node.command_hash, log);
+            oldest_output_mtime = Some(match oldest_output_mtime {
+                Some(prev) => prev.min(mtime),
+                None => mtime,
+            });
+        }
+        let Some(output_mtime) = oldest_output_mtime else {
+            return false;
+        };
+
+        // Check command hash hasn't changed across all edge outputs
+        if node.command.is_some()
+            && node
+                .edge_outputs()
+                .into_iter()
+                .chain(extra_outputs.iter().map(String::as_str))
+                .any(|out| {
+                    log.get_command_hash(out)
+                        .is_some_and(|logged| logged != node.command_hash)
+                })
+        {
+            return false;
+        }
+
+        // Check all inputs are older than output
+        for dep in node.dirty_check_deps() {
+            if let Some(dep_mtime) = mtimes.get(dep.as_str()).copied().flatten() {
+                if dep_mtime > output_mtime {
                     return false;
                 }
             }
         }
 
-        // Check all inputs are older than output
-        for dep in node.dirty_check_deps() {
-            if let Some(Some(dep_mtime)) = mtimes.get(dep.as_str()) {
-                if *dep_mtime > output_mtime {
-                    return false;
+        // Check dynamic implicit inputs from dyndep
+        if let Some(binding) = binding {
+            for dep in &binding.extra_implicit_inputs {
+                match mtimes.get(dep.as_str()).copied().flatten() {
+                    Some(dep_mtime) if dep_mtime > output_mtime => return false,
+                    None => return false,
+                    Some(_) => {}
                 }
             }
         }
 
         if !node.depfile.is_empty() {
-            if let Ok(parsed) = crate::executor::depfile::parse(&node.depfile) {
+            if let Ok(parsed) = crate::parser::depfile::parse(&node.depfile) {
                 for dep in &parsed.deps {
                     match get_mtime_ns(Path::new(dep.as_str())) {
                         Some(dep_mtime) if dep_mtime > output_mtime => return false,
                         None => return false,
-                        _ => {}
+                        Some(_) => {}
                     }
                 }
             }

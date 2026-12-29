@@ -2,6 +2,7 @@ use crate::error::ParseError;
 use std::collections::HashMap;
 
 /// Simple line-based lexer for ninja files
+#[derive(Debug)]
 pub struct Lexer<'a> {
     lines: std::iter::Peekable<std::str::Lines<'a>>,
     line_number: usize,
@@ -48,20 +49,25 @@ fn name(c: char) -> bool {
     simple_name(c) || c == '.'
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EvalMode {
+    Value,
+    Path,
+}
+
 /// Ninja's ReadEvalString treats delimiters as syntax only in paths. Emit
 /// variable values directly so their contents cannot become new tokens.
 fn read_eval_string(
     input: &mut &str,
-    path: bool,
+    mode: EvalMode,
     mut lookup: impl FnMut(&str, &mut String),
 ) -> Result<String, &'static str> {
     const BAD_ESCAPE: &str = "bad $-escape (literal $ must be written as $$)";
     let mut result = String::new();
     loop {
-        let end = if path {
-            input.find(['$', ' ', ':', '|'])
-        } else {
-            input.find('$')
+        let end = match mode {
+            EvalMode::Path => input.find(['$', ' ', ':', '|']),
+            EvalMode::Value => input.find('$'),
         }
         .unwrap_or(input.len());
         result.push_str(&input[..end]);
@@ -100,7 +106,7 @@ pub(crate) fn expand(
     mut value: &str,
     lookup: impl FnMut(&str, &mut String),
 ) -> Result<String, &'static str> {
-    read_eval_string(&mut value, false, lookup)
+    read_eval_string(&mut value, EvalMode::Value, lookup)
 }
 
 /// Read groups of paths and the punctuation between them in a logical line.
@@ -108,28 +114,33 @@ pub(super) struct PathReader<'a> {
     rest: &'a str,
     line: usize,
     globals: &'a HashMap<String, String>,
-    pub locals: Option<&'a HashMap<String, String>>,
+    locals: Option<&'a HashMap<String, String>>,
 }
 
 impl<'a> PathReader<'a> {
-    pub fn new(rest: &'a str, line: usize, globals: &'a HashMap<String, String>) -> Self {
+    pub(super) fn new(
+        rest: &'a str,
+        line: usize,
+        globals: &'a HashMap<String, String>,
+        locals: Option<&'a HashMap<String, String>>,
+    ) -> Self {
         Self {
             rest: rest.trim_start_matches(' '),
             line,
             globals,
-            locals: None,
+            locals,
         }
     }
 
-    pub fn error(&self, message: &str) -> ParseError {
+    pub(super) fn error(&self, message: &str) -> ParseError {
         ParseError::Syntax {
             line: self.line,
             message: message.to_owned(),
         }
     }
 
-    pub fn eat(&mut self, token: &str) -> bool {
-        if token == "|" && self.rest.starts_with("||") {
+    pub(super) fn eat(&mut self, token: &str) -> bool {
+        if token == "|" && (self.rest.starts_with("||") || self.rest.starts_with("|@")) {
             return false;
         }
         if let Some(rest) = self.rest.strip_prefix(token) {
@@ -139,7 +150,12 @@ impl<'a> PathReader<'a> {
         false
     }
 
-    pub fn read_ident(&mut self) -> Result<String, ParseError> {
+    /// Read a rule identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParseError::Syntax`] if no valid identifier is present.
+    pub(super) fn read_ident(&mut self) -> Result<String, ParseError> {
         let tail = self.rest.trim_start_matches(name);
         let ident = &self.rest[..self.rest.len() - tail.len()];
         if ident.is_empty() {
@@ -149,10 +165,15 @@ impl<'a> PathReader<'a> {
         Ok(ident.to_owned())
     }
 
-    pub fn read_paths(&mut self) -> Result<Vec<String>, ParseError> {
+    /// Read zero or more whitespace-separated Ninja paths up to `:` or `|`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParseError::Syntax`] on invalid `$`-escapes or empty paths.
+    pub(super) fn read_paths(&mut self) -> Result<Vec<String>, ParseError> {
         let mut paths = Vec::new();
         while !self.rest.is_empty() && !self.rest.starts_with([':', '|']) {
-            let value = read_eval_string(&mut self.rest, true, |key, out| {
+            let value = read_eval_string(&mut self.rest, EvalMode::Path, |key, out| {
                 if let Some(value) = self
                     .locals
                     .and_then(|m| m.get(key))
@@ -171,7 +192,12 @@ impl<'a> PathReader<'a> {
         Ok(paths)
     }
 
-    pub fn finish(&self) -> Result<(), ParseError> {
+    /// Ensure no unparsed trailing tokens remain on the logical line.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParseError::Syntax`] if trailing tokens remain.
+    pub(super) fn finish(&self) -> Result<(), ParseError> {
         if self.rest.is_empty() {
             Ok(())
         } else {
@@ -216,5 +242,17 @@ mod tests {
         assert_eq!(lexer.peek_line(), Some("line1"));
         assert_eq!(lexer.next_line(), Some("line1".to_string()));
         assert_eq!(lexer.peek_line(), Some("line2"));
+    }
+
+    #[test]
+    fn path_reader_distinguishes_pipe_order_only_and_validations() {
+        let globals = HashMap::new();
+        let mut reader = PathReader::new("a.c|@val1 val2", 1, &globals, None);
+        assert_eq!(reader.read_paths().unwrap(), vec!["a.c"]);
+        assert!(!reader.eat("|"));
+        assert!(!reader.eat("||"));
+        assert!(reader.eat("|@"));
+        assert_eq!(reader.read_paths().unwrap(), vec!["val1", "val2"]);
+        assert!(reader.finish().is_ok());
     }
 }

@@ -41,6 +41,8 @@ pub struct Rule {
     pub rspfile_content: Option<String>,
     /// Pool to use for this rule
     pub pool: Option<String>,
+    /// Path to dyndep file for dynamic dependencies
+    pub dyndep: Option<String>,
     /// Additional variables
     pub variables: HashMap<String, String>,
 }
@@ -60,6 +62,8 @@ pub struct Build {
     pub implicit_deps: Vec<String>,
     /// Order-only dependencies (after ||)
     pub order_only_deps: Vec<String>,
+    /// Validation targets (after |@)
+    pub validations: Vec<String>,
     /// Build-specific variable overrides
     pub variables: HashMap<String, String>,
 }

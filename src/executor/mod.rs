@@ -1,22 +1,39 @@
-pub(crate) mod depfile;
+pub(crate) use crate::parser::depfile;
+pub use crate::parser::dyndep;
+mod plan;
 mod runner;
+#[cfg(test)]
+mod tests;
+mod worker;
 
 use crate::buildlog::BuildLog;
+
+use crate::buildlog::get_mtime_ns;
 use crate::cache::{Cache, CacheConfig};
 use crate::error::ExecError;
-use crate::graph::{Graph, Node};
+use crate::graph::Graph;
 use crate::output::{JsonEvent, OutputMode};
 use crate::trace::BuildTrace;
-use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use plan::{BuildPlan, EdgeKey, RestatPolicy, RunMode};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::process::Command;
-use tokio::sync::Semaphore;
 use tracing::{debug, info};
+use worker::{BuildState, NodeExecParams, TaskFailure, TaskOutcome, TraceCacheStatus};
+
+use worker::{
+    duration_to_u64_ms, duration_to_u64_us, execute_node_async, write_stderr_line,
+    write_stdout_line,
+};
+
+type EdgeHandle = tokio::task::JoinHandle<Result<TaskOutcome, TaskFailure>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EdgeKind {
+    Command,
+    Phony,
+}
 
 /// Collect environment variables that commonly affect build outputs.
 ///
@@ -104,12 +121,13 @@ impl Stats {
     pub fn print(&self, output_mode: OutputMode) {
         match output_mode {
             OutputMode::Human => {
-                eprintln!();
-                eprintln!("build statistics:");
-                eprintln!("    started: {} edges", self.started);
-                eprintln!("   finished: {} edges", self.finished);
-                eprintln!("     failed: {} edges", self.failed);
-                eprintln!("    skipped: {} edges", self.skipped);
+                let mut stderr = std::io::stderr().lock();
+                let _ = writeln!(stderr);
+                let _ = writeln!(stderr, "build statistics:");
+                let _ = writeln!(stderr, "    started: {} edges", self.started);
+                let _ = writeln!(stderr, "   finished: {} edges", self.finished);
+                let _ = writeln!(stderr, "     failed: {} edges", self.failed);
+                let _ = writeln!(stderr, "    skipped: {} edges", self.skipped);
                 if self.cache_hits > 0 || self.cache_misses > 0 {
                     let total = self.cache_hits + self.cache_misses;
                     let hit_rate = if total > 0 {
@@ -117,10 +135,14 @@ impl Stats {
                     } else {
                         0.0
                     };
-                    eprintln!("  cache hit: {} ({:.1}%)", self.cache_hits, hit_rate);
-                    eprintln!(" cache miss: {}", self.cache_misses);
+                    let _ = writeln!(
+                        stderr,
+                        "  cache hit: {} ({:.1}%)",
+                        self.cache_hits, hit_rate
+                    );
+                    let _ = writeln!(stderr, " cache miss: {}", self.cache_misses);
                 }
-                eprintln!("       time: {:.3}s", self.total_time.as_secs_f64());
+                let _ = writeln!(stderr, "       time: {:.3}s", self.total_time.as_secs_f64());
             }
             OutputMode::Json => {
                 // JSON stats are included in BuildFinished event
@@ -129,238 +151,34 @@ impl Stats {
     }
 }
 
-/// Tracks the current state of a build node
-#[derive(Debug, Clone, PartialEq, Eq, Copy)]
-enum NodeState {
-    /// Waiting for dependencies
-    Pending,
-    /// Dependencies satisfied, waiting for semaphore
-    Ready,
-    /// Actively executing
-    Running,
-    /// Successfully completed
-    Completed,
-    /// Command failed
-    Failed,
-    /// Skipped because a dependency failed or build was cancelled
-    Cancelled,
-}
-
-/// Error returned when an invalid state transition is attempted
-#[derive(Debug)]
-struct InvalidTransition {
-    from: NodeState,
-    to: NodeState,
-}
-
-impl std::fmt::Display for InvalidTransition {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "invalid node state transition: {:?} -> {:?}",
-            self.from, self.to
-        )
+fn record_edge_in_log(
+    log: &mut Option<&mut BuildLog>,
+    outputs: &[String],
+    command_hash: u64,
+    restat: RestatPolicy,
+    newest_input_mtime: u64,
+    start_ms: u64,
+    end_ms: u64,
+) {
+    let Some(build_log) = log.as_deref_mut() else {
+        return;
+    };
+    for out in outputs {
+        let disk_mtime = get_mtime_ns(Path::new(out)).unwrap_or(0);
+        let log_mtime = if disk_mtime > 0 && restat == RestatPolicy::Restat {
+            disk_mtime.max(newest_input_mtime)
+        } else {
+            disk_mtime
+        };
+        build_log.record_with_mtime(out, command_hash, start_ms, end_ms, log_mtime);
     }
 }
 
-impl NodeState {
-    /// Attempt to transition from `self` to `new`, returning `Err` if invalid.
-    fn transition(self, new: NodeState) -> Result<NodeState, InvalidTransition> {
-        match (self, new) {
-            // From Pending
-            (NodeState::Pending, NodeState::Ready)
-            | (NodeState::Pending, NodeState::Running)
-            | (NodeState::Pending, NodeState::Completed) // restored from cache
-            | (NodeState::Pending, NodeState::Cancelled) => Ok(new),
-            // From Ready
-            (NodeState::Ready, NodeState::Running) | (NodeState::Ready, NodeState::Cancelled) => {
-                Ok(new)
-            }
-            // From Running
-            (NodeState::Running, NodeState::Completed)
-            | (NodeState::Running, NodeState::Failed)
-            | (NodeState::Running, NodeState::Cancelled) => Ok(new),
-            // Same state is idempotent
-            (old, new) if old == new => Ok(new),
-            // All other combinations are invalid
-            (from, to) => Err(InvalidTransition { from, to }),
+fn save_build_log(log: Option<&BuildLog>) {
+    if let Some(build_log) = log {
+        if let Err(e) = build_log.save() {
+            debug!("Failed to save .ninja_log: {e}");
         }
-    }
-}
-
-/// Shared state for parallel execution
-struct BuildState {
-    /// Node states (completed, failed, etc.) - single source of truth
-    node_states: Mutex<HashMap<String, NodeState>>,
-    /// Number of failures
-    fail_count: AtomicUsize,
-    /// Counter for progress display
-    progress: AtomicUsize,
-    /// Total number of nodes to build
-    total: usize,
-    /// Pool semaphores for limiting parallelism
-    pools: HashMap<String, Arc<Semaphore>>,
-    /// Default semaphore for job limiting
-    job_semaphore: Arc<Semaphore>,
-    /// Console pool (depth=1 by default)
-    console_semaphore: Arc<Semaphore>,
-    /// Cache hits counter
-    cache_hits: AtomicUsize,
-    /// Cache misses counter
-    cache_misses: AtomicUsize,
-    /// Output mode for progress reporting
-    output_mode: OutputMode,
-    /// Build trace for chrome://tracing output
-    trace: Arc<BuildTrace>,
-}
-
-impl BuildState {
-    fn new(
-        parallelism: usize,
-        total: usize,
-        pools: &HashMap<String, usize>,
-        output_mode: OutputMode,
-        trace: Arc<BuildTrace>,
-    ) -> Self {
-        let mut pool_sems = HashMap::new();
-        for (name, depth) in pools {
-            pool_sems.insert(name.clone(), Arc::new(Semaphore::new(*depth)));
-        }
-
-        Self {
-            node_states: Mutex::new(HashMap::new()),
-            fail_count: AtomicUsize::new(0),
-            progress: AtomicUsize::new(0),
-            total,
-            pools: pool_sems,
-            job_semaphore: Arc::new(Semaphore::new(parallelism.max(1))),
-            console_semaphore: Arc::new(Semaphore::new(1)),
-            cache_hits: AtomicUsize::new(0),
-            cache_misses: AtomicUsize::new(0),
-            output_mode,
-            trace,
-        }
-    }
-
-    fn apply_transition(&self, path: &str, new: NodeState) {
-        let mut states = self.node_states.lock();
-        let current = states.get(path).copied().unwrap_or(NodeState::Pending);
-        match current.transition(new) {
-            Ok(NodeState::Failed) if current != NodeState::Failed => {
-                states.insert(path.to_string(), NodeState::Failed);
-                self.fail_count.fetch_add(1, Ordering::SeqCst);
-            }
-            Ok(final_state) => {
-                states.insert(path.to_string(), final_state);
-            }
-            Err(e) => {
-                tracing::warn!("State transition error for {}: {}", path, e);
-            }
-        }
-    }
-
-    fn mark_ready(&self, path: &str) {
-        self.apply_transition(path, NodeState::Ready);
-    }
-
-    fn mark_running(&self, path: &str) {
-        self.apply_transition(path, NodeState::Running);
-    }
-
-    fn mark_completed(&self, path: &str) {
-        self.apply_transition(path, NodeState::Completed);
-    }
-
-    fn mark_failed(&self, path: &str) {
-        self.apply_transition(path, NodeState::Failed);
-    }
-
-    fn mark_cancelled(&self, path: &str) {
-        self.apply_transition(path, NodeState::Cancelled);
-    }
-
-    fn has_failed_dep(&self, deps: &[String]) -> bool {
-        let states = self.node_states.lock();
-        deps.iter().any(|d| {
-            matches!(
-                states.get(d).copied(),
-                Some(NodeState::Failed) | Some(NodeState::Cancelled)
-            )
-        })
-    }
-
-    fn blocking_dep<'a>(
-        &self,
-        deps: &'a [String],
-        needs_build: &HashSet<String>,
-    ) -> Option<&'a str> {
-        let states = self.node_states.lock();
-        deps.iter()
-            .find(|d| needs_build.contains(*d) && states.get(*d) != Some(&NodeState::Completed))
-            .map(String::as_str)
-    }
-
-    fn stall_error(&self, pending: &[&Node], needs_build: &HashSet<String>) -> ExecError {
-        const LIMIT: usize = 3;
-        let mut blocked = pending
-            .iter()
-            .take(LIMIT)
-            .map(|node| match self.blocking_dep(&node.deps, needs_build) {
-                Some(dep) => format!("'{}' waiting for '{dep}'", node.path),
-                None => format!("'{}' pending", node.path),
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        if pending.len() > LIMIT {
-            blocked.push_str(&format!(" ({} more)", pending.len() - LIMIT));
-        }
-        ExecError::BuildStalled(blocked)
-    }
-
-    fn next_progress(&self) -> usize {
-        self.progress.fetch_add(1, Ordering::SeqCst) + 1
-    }
-
-    fn get_pool_semaphore(&self, pool: Option<&str>) -> Arc<Semaphore> {
-        match pool {
-            Some("console") => self.console_semaphore.clone(),
-            Some(name) => self
-                .pools
-                .get(name)
-                .cloned()
-                .unwrap_or(self.job_semaphore.clone()),
-            None => self.job_semaphore.clone(),
-        }
-    }
-
-    fn record_cache_hit(&self) {
-        self.cache_hits.fetch_add(1, Ordering::SeqCst);
-    }
-
-    fn record_cache_miss(&self) {
-        self.cache_misses.fetch_add(1, Ordering::SeqCst);
-    }
-
-    fn allocate_tid(&self) -> u32 {
-        self.trace.allocate_tid()
-    }
-
-    #[allow(dead_code)]
-    fn trace_begin(&self, target: &str, command: Option<&str>, tid: u32) -> u64 {
-        self.trace.begin_target(target, command, tid)
-    }
-
-    fn trace_complete(
-        &self,
-        target: &str,
-        start_us: u64,
-        duration_us: u64,
-        tid: u32,
-        command: Option<&str>,
-        cache_hit: bool,
-    ) {
-        self.trace
-            .complete_target(target, start_us, duration_us, tid, command, cache_hit);
     }
 }
 
@@ -370,9 +188,17 @@ pub struct Executor {
     cache: Option<Cache>,
 }
 
+impl std::fmt::Debug for Executor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Executor")
+            .field("config", &self.config)
+            .field("cache_enabled", &self.cache.is_some())
+            .finish()
+    }
+}
+
 impl Executor {
     pub fn new(config: Config) -> Self {
-        // Try to open the cache
         let cache = if config.cache_config.enabled {
             match Cache::open(config.cache_config.clone()) {
                 Ok(c) => {
@@ -380,7 +206,7 @@ impl Executor {
                     Some(c)
                 }
                 Err(e) => {
-                    eprintln!("Warning: failed to open cache: {}", e);
+                    write_stderr_line(&format!("Warning: failed to open cache: {e}"));
                     None
                 }
             }
@@ -391,128 +217,346 @@ impl Executor {
         Self { config, cache }
     }
 
-    /// Run the build for given targets
+    /// Run the build for given targets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] if target discovery, `dyndep` loading, cycle detection,
+    /// command spawning, or any build or validation edge fails.
     pub fn run(&self, graph: &Graph, targets: &[&str]) -> Result<Stats, ExecError> {
         self.run_with_log(graph, targets, None)
     }
 
     /// Run the build for given targets, checking and updating `.ninja_log` when supplied.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecError`] if target discovery, `dyndep` loading, cycle detection,
+    /// command spawning, or any build or validation edge fails.
     pub fn run_with_log(
         &self,
         graph: &Graph,
         targets: &[&str],
         log: Option<&mut BuildLog>,
     ) -> Result<Stats, ExecError> {
-        // Use configured runtime handle if available, otherwise create one
         if let Some(handle) = &self.config.runtime {
-            handle.block_on(self.run_async(graph, targets, log))
+            self.run_with_runtime(handle, graph, targets, log)
         } else {
-            // Create a new runtime for this build
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(self.config.parallelism.clamp(1, num_cpus::get().max(1)))
                 .enable_all()
                 .build()
                 .map_err(ExecError::SpawnError)?;
 
-            rt.block_on(self.run_async(graph, targets, log))
+            self.run_with_runtime(rt.handle(), graph, targets, log)
         }
     }
 
-    /// Handle the result of a completed task
-    #[allow(clippy::type_complexity)]
     fn handle_task_result(
-        result: Result<
-            Result<(Vec<String>, bool, Option<String>, u64, u64, u64), (String, ExecError)>,
-            tokio::task::JoinError,
-        >,
+        result: Result<Result<TaskOutcome, TaskFailure>, tokio::task::JoinError>,
+        plan: &mut BuildPlan<'_>,
         cache: &Option<Cache>,
         log: &mut Option<&mut BuildLog>,
+        run_mode: RunMode,
     ) {
         match result {
-            Ok(Ok((outputs, executed, cache_key, command_hash, start_ms, end_ms))) => {
-                if executed {
-                    if let (Some(c), Some(key)) = (cache, cache_key) {
-                        let out_paths: Vec<&Path> = outputs.iter().map(Path::new).collect();
+            Ok(Ok(outcome)) => {
+                plan.mark_edge_done(
+                    &outcome.key,
+                    &outcome.outputs,
+                    outcome.restat,
+                    &outcome.pre_mtimes,
+                    run_mode,
+                );
+                if outcome.executed {
+                    if let (Some(c), Some(key)) = (cache, outcome.cache_key) {
+                        let out_paths: Vec<&Path> = outcome.outputs.iter().map(Path::new).collect();
                         if let Err(e) = c.store(&key, &out_paths, "") {
-                            debug!("Failed to cache {:?}: {}", outputs, e);
+                            debug!("Failed to cache {:?}: {}", outcome.outputs, e);
                         }
                     }
-                    if let Some(build_log) = log.as_deref_mut() {
-                        for out in &outputs {
-                            build_log.record(out, command_hash, start_ms, end_ms);
-                        }
-                    }
+                    record_edge_in_log(
+                        log,
+                        &outcome.outputs,
+                        outcome.command_hash,
+                        outcome.restat,
+                        outcome.newest_input_mtime,
+                        outcome.start_ms,
+                        outcome.end_ms,
+                    );
                 }
             }
-            Ok(Err((path, e))) => {
-                eprintln!("FAILED: {}", path);
-                if let ExecError::CommandFailed { command, code } = &e {
-                    eprintln!("Command: {}", command);
-                    eprintln!("Exit code: {}", code);
+            Ok(Err(failure)) => {
+                plan.mark_edge_failed(&failure.key);
+                write_stderr_line(&format!("FAILED: {}", failure.path));
+                if let ExecError::CommandFailed { command, code } = &failure.error {
+                    write_stderr_line(&format!("Command: {command}"));
+                    write_stderr_line(&format!("Exit code: {code}"));
                 }
             }
             Err(e) => {
-                eprintln!("Task error: {}", e);
+                write_stderr_line(&format!("Task error: {e}"));
             }
         }
     }
 
-    async fn run_async(
+    fn compute_cache_key(
         &self,
+        command: Option<&str>,
+        edge_kind: EdgeKind,
+        deps: &[String],
+        depfile: &str,
+    ) -> Option<String> {
+        let (Some(cache), Some(cmd)) = (&self.cache, command) else {
+            return None;
+        };
+        if edge_kind == EdgeKind::Phony {
+            return None;
+        }
+        let env_vars = collect_relevant_env_vars();
+        let env_refs: Vec<(&str, &str)> = env_vars.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let mut owned_inputs: Vec<String> = deps.to_vec();
+        if !depfile.is_empty() {
+            if let Ok(parsed) = depfile::parse(depfile) {
+                owned_inputs.extend(parsed.deps);
+            }
+        }
+        let input_paths: Vec<&Path> = owned_inputs.iter().map(|d| Path::new(d.as_str())).collect();
+        match cache.action_key(cmd, &input_paths, &env_refs) {
+            Ok(key) => Some(key),
+            Err(e) => {
+                tracing::warn!("Failed to compute cache key: {e}");
+                None
+            }
+        }
+    }
+
+    fn try_restore_cache(
+        &self,
+        cache_key: Option<&str>,
+        path: &str,
+        outputs: &[String],
+        description: Option<&str>,
+        command: Option<&str>,
+        state: &BuildState,
+    ) -> bool {
+        let (Some(cache), Some(key)) = (&self.cache, cache_key) else {
+            return false;
+        };
+        let Some(entry) = cache.lookup(key) else {
+            return false;
+        };
+        match cache.restore(&entry) {
+            Ok(true) => {
+                state.record_cache_hit();
+                for out in outputs {
+                    state.mark_completed(out);
+                }
+                let idx = state.next_progress();
+                let total = state.total();
+                match state.output_mode() {
+                    OutputMode::Human => {
+                        let desc = description.unwrap_or("cached");
+                        write_stdout_line(&format!("[{idx}/{total}] {desc} (cached)"));
+                    }
+                    OutputMode::Json => {
+                        JsonEvent::CacheHit {
+                            target: path,
+                            index: idx,
+                            total,
+                        }
+                        .emit();
+                    }
+                }
+                let tid = state.allocate_tid();
+                let trace_start = state.trace_timestamp();
+                state.trace_complete(path, trace_start, 0, tid, command, TraceCacheStatus::Hit);
+                true
+            }
+            Ok(false) => {
+                debug!("Cache entry found but blob missing for {path}");
+                false
+            }
+            Err(e) => {
+                debug!("Cache restore failed for {path}: {e}");
+                false
+            }
+        }
+    }
+
+    fn drain_handles(
+        &self,
+        rt_handle: &tokio::runtime::Handle,
+        handles: Vec<EdgeHandle>,
+        plan: &mut BuildPlan<'_>,
+        log: &mut Option<&mut BuildLog>,
+        run_mode: RunMode,
+    ) {
+        for handle in handles {
+            let result = rt_handle.block_on(handle);
+            Self::handle_task_result(result, plan, &self.cache, log, run_mode);
+        }
+    }
+
+    fn spawn_edge_task(
+        &self,
+        rt_handle: &tokio::runtime::Handle,
+        plan: &BuildPlan<'_>,
+        key: &EdgeKey,
+        start: Instant,
+        state: &Arc<BuildState>,
+        run_mode: RunMode,
+    ) -> Option<EdgeHandle> {
+        let entry = plan.entry(key)?;
+        let key = key.clone();
+        let node = entry.node;
+        let path = node.path.clone();
+        let outputs = entry.outputs.clone();
+        let restat = entry.restat;
+        let pre_mtimes = entry.snapshot_output_mtimes();
+        let newest_input_mtime = entry.newest_input_mtime();
+        let command_hash = node.command_hash;
+        let command = node.command.clone();
+        let description = node.description.clone();
+        let is_phony = node.is_phony;
+        let depfile = node.depfile.clone();
+        let rspfile = node.rspfile.clone();
+        let rspfile_content = node.rspfile_content.clone();
+        let pool = node.pool.clone();
+        let all_deps: Vec<String> = entry.all_deps().map(str::to_owned).collect();
+
+        let edge_kind = if is_phony {
+            EdgeKind::Phony
+        } else {
+            EdgeKind::Command
+        };
+        let cache_key = self.compute_cache_key(command.as_deref(), edge_kind, &all_deps, &depfile);
+
+        if run_mode == RunMode::Execute
+            && self.try_restore_cache(
+                cache_key.as_deref(),
+                &path,
+                &outputs,
+                description.as_deref(),
+                command.as_deref(),
+                state,
+            )
+        {
+            return None;
+        }
+        for out in &outputs {
+            state.mark_ready(out);
+        }
+
+        let state = Arc::clone(state);
+        let config = self.config.clone();
+
+        let handle = rt_handle.spawn(async move {
+            let sem = state.get_pool_semaphore(pool.as_deref());
+            let _permit = match sem.acquire().await {
+                Ok(permit) => permit,
+                Err(e) => {
+                    tracing::error!("Failed to acquire semaphore: {e}");
+                    state.mark_edge_failed(&outputs);
+                    return Err(TaskFailure {
+                        key,
+                        path,
+                        error: ExecError::SpawnError(std::io::Error::other(format!(
+                            "semaphore error: {e}"
+                        ))),
+                    });
+                }
+            };
+
+            for out in &outputs {
+                state.mark_running(out);
+            }
+
+            let tid = state.allocate_tid();
+            let trace_start = state.trace_timestamp();
+            let start_ms = duration_to_u64_ms(start.elapsed());
+            let exec_start = Instant::now();
+            let idx = state.next_progress();
+            let total = state.total();
+
+            let params = NodeExecParams {
+                path: &path,
+                outputs: &outputs,
+                command: command.as_deref(),
+                description: description.as_deref(),
+                is_phony,
+                depfile: &depfile,
+                rspfile: rspfile.as_deref(),
+                rspfile_content: rspfile_content.as_deref(),
+                idx,
+                total,
+            };
+            let result = execute_node_async(&params, &config, &state).await;
+
+            let duration_us = duration_to_u64_us(exec_start.elapsed());
+            let end_ms = duration_to_u64_ms(start.elapsed());
+            state.trace_complete(
+                &path,
+                trace_start,
+                duration_us,
+                tid,
+                command.as_deref(),
+                TraceCacheStatus::Miss,
+            );
+
+            match result {
+                Ok(executed) => {
+                    for out in &outputs {
+                        state.mark_completed(out);
+                    }
+                    Ok(TaskOutcome {
+                        key,
+                        outputs,
+                        executed,
+                        cache_key,
+                        command_hash,
+                        restat,
+                        pre_mtimes,
+                        newest_input_mtime,
+                        start_ms,
+                        end_ms,
+                    })
+                }
+                Err(error) => {
+                    state.mark_edge_failed(&outputs);
+                    Err(TaskFailure { key, path, error })
+                }
+            }
+        });
+        Some(handle)
+    }
+
+    fn run_with_runtime(
+        &self,
+        rt_handle: &tokio::runtime::Handle,
         graph: &Graph,
         targets: &[&str],
         mut log: Option<&mut BuildLog>,
     ) -> Result<Stats, ExecError> {
         let start = Instant::now();
+        let run_mode = if self.config.dry_run {
+            RunMode::DryRun
+        } else {
+            RunMode::Execute
+        };
 
-        // Get all nodes in topological order
-        let topo_order = graph
-            .topo_order(targets)
-            .map_err(|_| ExecError::SubcommandFailed)?;
-
-        // Filter to nodes that need rebuilding
-        let mut needs_build: HashSet<String> = HashSet::new();
-
-        // Dependencies precede their consumers. Propagate changes through
-        // normal inputs only, but wait for order-only inputs when scheduling.
-        for node in &topo_order {
-            let cmd_changed = node.command.is_some()
-                && log
-                    .as_deref()
-                    .and_then(|l| l.get_command_hash(&node.path))
-                    .is_some_and(|logged| logged != node.command_hash);
-            let needs_it = cmd_changed
-                || node.needs_rebuild()
-                || node
-                    .dirty_check_deps()
-                    .iter()
-                    .any(|d| needs_build.contains(d));
-
-            if needs_it && !node.is_source {
-                for out in node.edge_outputs() {
-                    needs_build.insert(out.to_string());
-                }
-                if self.config.explain && (cmd_changed || node.needs_rebuild()) {
-                    self.explain_rebuild(node);
-                }
+        let mut plan = BuildPlan::new(graph, targets)?;
+        let initial = plan.resolve(log.as_deref(), run_mode)?;
+        if self.config.explain {
+            for line in plan.explain_unexplained(log.as_deref()) {
+                write_stdout_line(&line);
             }
         }
 
-        // Collect unique build edges to execute (avoiding running multi-output
-        // edges once per output concurrently).
-        let mut seen_edges: HashSet<usize> = HashSet::new();
-        let work: Vec<&Node> = topo_order
-            .iter()
-            .filter(|n| {
-                needs_build.contains(&n.path) && (n.edge_id == 0 || seen_edges.insert(n.edge_id))
-            })
-            .copied()
-            .collect();
-
-        let total = work.len();
-        if total == 0 {
+        let initial_total = initial.newly_activated;
+        if initial_total == 0 && !plan.has_deferred() {
             match self.config.output_mode {
-                OutputMode::Human => println!("ninja: no work to do."),
+                OutputMode::Human => write_stdout_line("ninja: no work to do."),
                 OutputMode::Json => JsonEvent::NoWorkToDo.emit(),
             }
             return Ok(Stats {
@@ -521,283 +565,140 @@ impl Executor {
             });
         }
 
-        // Collect pool depths from graph
         let pools = graph.pool_depths();
-
-        // Emit build started event for JSON mode
         if self.config.output_mode == OutputMode::Json {
             JsonEvent::BuildStarted {
-                total_targets: total,
+                total_targets: initial_total,
                 parallelism: self.config.parallelism,
             }
             .emit();
         }
 
-        // Create build trace (enabled if trace_file is set)
         let trace = Arc::new(BuildTrace::new(self.config.trace_file.is_some()));
         trace.add_metadata("process_name", "rninja");
 
-        // Create shared state
         let state = Arc::new(BuildState::new(
             self.config.parallelism,
-            total,
+            initial_total,
             &pools,
             self.config.output_mode,
-            trace.clone(),
+            Arc::clone(&trace),
         ));
 
-        // Execute nodes respecting dependencies
-        let mut handles = Vec::new();
-        let mut pending: Vec<&Node> = work.clone();
+        let mut handles: Vec<EdgeHandle> = Vec::new();
+        let mut needs_resolve = false;
 
-        while !pending.is_empty() || !handles.is_empty() {
-            // Check if we should stop due to failures
-            let fail_count = state.fail_count.load(Ordering::SeqCst);
+        while plan.has_pending() || plan.has_deferred() || !handles.is_empty() {
+            let fail_count = state.fail_count();
             if self.config.keep_going > 0 && fail_count >= self.config.keep_going {
-                // Cancel remaining pending work
-                for node in &pending {
-                    state.mark_cancelled(&node.path);
+                for out in plan.cancel_all_pending() {
+                    state.mark_cancelled(&out);
                 }
                 break;
             }
 
-            // Find nodes that are ready to execute
-            let mut ready = Vec::new();
-            let mut still_pending = Vec::new();
-
-            for node in pending {
-                if state.has_failed_dep(&node.deps) {
-                    // Skip nodes with failed dependencies
-                    state.mark_cancelled(&node.path);
-                    continue;
-                }
-
-                if state.blocking_dep(&node.deps, &needs_build).is_none() {
-                    ready.push(node);
-                } else {
-                    still_pending.push(node);
-                }
-            }
-
-            pending = still_pending;
-            let spawned_any = !ready.is_empty();
-
-            // Spawn tasks for ready nodes
-            for node in ready {
-                let state = state.clone();
-                let config = self.config.clone();
-                let path = node.path.clone();
-                let outputs: Vec<String> = node
-                    .edge_outputs()
-                    .into_iter()
-                    .map(str::to_string)
-                    .collect();
-                let command_hash = node.command_hash;
-                let command = node.command.clone();
-                let description = node.description.clone();
-                let is_phony = node.is_phony;
-                let depfile = node.depfile.clone();
-                let rspfile = node.rspfile.clone();
-                let rspfile_content = node.rspfile_content.clone();
-                let pool = node.pool.clone();
-                let deps = node.deps.clone();
-
-                // Collect environment variables that affect the build
-                let env_vars = collect_relevant_env_vars();
-                let env_refs: Vec<(&str, &str)> =
-                    env_vars.iter().map(|(k, v)| (*k, v.as_str())).collect();
-
-                // Compute cache key (including discovered depfile headers when present)
-                let cache_key = if let (Some(cache), Some(cmd)) = (&self.cache, &command) {
-                    if !is_phony {
-                        let mut owned_inputs: Vec<String> = deps.clone();
-                        if !depfile.is_empty() {
-                            if let Ok(parsed) = depfile::parse(&depfile) {
-                                owned_inputs.extend(parsed.deps);
-                            }
-                        }
-                        let input_paths: Vec<_> =
-                            owned_inputs.iter().map(|d| Path::new(d.as_str())).collect();
-                        match cache.action_key(cmd, &input_paths, &env_refs) {
-                            Ok(key) => Some(key),
-                            Err(e) => {
-                                tracing::warn!("Failed to compute cache key: {}", e);
-                                None
-                            }
-                        }
-                    } else {
-                        None
+            if needs_resolve {
+                let resolution = match plan.resolve(log.as_deref(), run_mode) {
+                    Ok(res) => res,
+                    Err(err) => {
+                        self.drain_handles(rt_handle, handles, &mut plan, &mut log, run_mode);
+                        save_build_log(log.as_deref());
+                        return Err(err);
                     }
-                } else {
-                    None
                 };
-
-                // Check cache and try restore synchronously before spawning
-                let mut restored = false;
-                if let (Some(cache), Some(key)) = (&self.cache, &cache_key) {
-                    if let Some(entry) = cache.lookup(key) {
-                        match cache.restore(&entry) {
-                            Ok(true) => {
-                                state.record_cache_hit();
-                                for out in &outputs {
-                                    state.mark_completed(out);
-                                }
-                                restored = true;
-                            }
-                            Ok(false) => {
-                                debug!("Cache entry found but blob missing for {}", path);
-                            }
-                            Err(e) => {
-                                debug!("Cache restore failed for {}: {}", path, e);
-                            }
-                        }
+                if resolution.newly_activated > 0 {
+                    state.add_total(resolution.newly_activated);
+                }
+                if resolution.pruned_edges > 0 {
+                    state.sub_total(resolution.pruned_edges);
+                }
+                if self.config.explain {
+                    for line in plan.explain_unexplained(log.as_deref()) {
+                        write_stdout_line(&line);
                     }
                 }
+                needs_resolve = false;
+            }
 
-                if restored {
-                    // Emit cache hit output and trace inline (no task spawn)
-                    let idx = state.next_progress();
-                    match state.output_mode {
-                        OutputMode::Human => {
-                            let desc = description.as_deref().unwrap_or("cached");
-                            println!("[{}/{}] {} (cached)", idx, state.total, desc);
-                            if let Err(e) = std::io::stdout().flush() {
-                                debug!("Failed to flush stdout: {}", e);
-                            }
-                        }
-                        OutputMode::Json => {
-                            JsonEvent::CacheHit {
-                                target: &path,
-                                index: idx,
-                                total: state.total,
-                            }
-                            .emit();
-                        }
-                    }
-                    let tid = state.allocate_tid();
-                    let trace_start = state.trace.timestamp();
-                    state.trace_complete(&path, trace_start, 0, tid, command.as_deref(), true);
-                    continue;
-                }
+            let batch = plan.take_ready_and_cancel_failed();
+            for out in &batch.cancelled_outputs {
+                state.mark_cancelled(out);
+            }
 
-                // Not restored from cache; spawn task for execution
-                for out in &outputs {
-                    state.mark_ready(out);
-                }
+            let mut progressed = !batch.cancelled_outputs.is_empty();
 
-                let handle = tokio::spawn(async move {
-                    // Acquire semaphore permit
-                    let sem = state.get_pool_semaphore(pool.as_deref());
-                    let _permit = match sem.acquire().await {
-                        Ok(permit) => permit,
-                        Err(e) => {
-                            tracing::error!("Failed to acquire semaphore: {}", e);
-                            for out in &outputs {
-                                state.mark_failed(out);
-                            }
-                            return Err((
-                                path,
-                                ExecError::SpawnError(std::io::Error::other(format!(
-                                    "semaphore error: {}",
-                                    e
-                                ))),
-                            ));
-                        }
-                    };
-
-                    for out in &outputs {
-                        state.mark_running(out);
-                    }
-
-                    // Allocate thread ID for tracing
-                    let tid = state.allocate_tid();
-                    let trace_start = state.trace.timestamp();
-                    let start_ms = start.elapsed().as_millis() as u64;
-                    let exec_start = Instant::now();
-
-                    let result = execute_node_async(
-                        &path,
-                        &outputs,
-                        command.as_deref(),
-                        description.as_deref(),
-                        is_phony,
-                        &depfile,
-                        rspfile.as_deref(),
-                        rspfile_content.as_deref(),
-                        state.next_progress(),
-                        state.total,
-                        &config,
-                        &state,
+            for key in batch.ready_keys {
+                progressed = true;
+                let Some(restored_meta) = plan.entry(&key).map(|e| {
+                    (
+                        e.outputs.clone(),
+                        e.snapshot_output_mtimes(),
+                        e.node.command_hash,
+                        e.restat,
+                        e.newest_input_mtime(),
                     )
-                    .await;
-
-                    // Record trace event
-                    let duration_us = exec_start.elapsed().as_micros() as u64;
-                    let end_ms = start.elapsed().as_millis() as u64;
-                    state.trace_complete(
-                        &path,
-                        trace_start,
-                        duration_us,
-                        tid,
-                        command.as_deref(),
-                        false,
+                }) else {
+                    continue;
+                };
+                if let Some(handle) =
+                    self.spawn_edge_task(rt_handle, &plan, &key, start, &state, run_mode)
+                {
+                    handles.push(handle);
+                } else {
+                    let (outputs, pre_mtimes, command_hash, restat, newest_input_mtime) =
+                        restored_meta;
+                    plan.mark_edge_done(
+                        &key,
+                        &outputs,
+                        RestatPolicy::Standard,
+                        &pre_mtimes,
+                        run_mode,
                     );
-
-                    match result {
-                        Ok(executed) => {
-                            for out in &outputs {
-                                state.mark_completed(out);
-                            }
-                            Ok((outputs, executed, cache_key, command_hash, start_ms, end_ms))
-                        }
-                        Err(e) => {
-                            for out in &outputs {
-                                state.mark_failed(out);
-                            }
-                            Err((path, e))
-                        }
-                    }
-                });
-
-                handles.push(handle);
+                    let now_ms = duration_to_u64_ms(start.elapsed());
+                    record_edge_in_log(
+                        &mut log,
+                        &outputs,
+                        command_hash,
+                        restat,
+                        newest_input_mtime,
+                        now_ms,
+                        now_ms,
+                    );
+                    needs_resolve = true;
+                }
             }
 
-            // A cache hit can make progress without spawning a task.
-            if !spawned_any && handles.is_empty() && !pending.is_empty() {
-                return Err(state.stall_error(&pending, &needs_build));
+            if needs_resolve {
+                continue;
             }
 
-            if !handles.is_empty() && (pending.is_empty() || !spawned_any) {
-                // Wait for at least one task to complete
-                let (result, _idx, remaining) = futures::future::select_all(handles).await;
+            if !progressed && handles.is_empty() && (plan.has_pending() || plan.has_deferred()) {
+                return Err(plan.stall_error());
+            }
+
+            if !handles.is_empty() && (!plan.has_pending() || !progressed) {
+                let (result, _idx, remaining) =
+                    rt_handle.block_on(futures::future::select_all(handles));
                 handles = remaining;
-
-                Self::handle_task_result(result, &self.cache, &mut log);
+                Self::handle_task_result(result, &mut plan, &self.cache, &mut log, run_mode);
+                needs_resolve = true;
             }
         }
 
-        // Wait for remaining handles
-        for handle in handles {
-            let result = handle.await;
-            Self::handle_task_result(result, &self.cache, &mut log);
-        }
+        self.drain_handles(rt_handle, handles, &mut plan, &mut log, run_mode);
+        save_build_log(log.as_deref());
 
-        if let Some(build_log) = log.as_deref() {
-            if let Err(e) = build_log.save() {
-                debug!("Failed to save .ninja_log: {}", e);
-            }
-        }
-
-        let fail_count = state.fail_count.load(Ordering::SeqCst);
-        let finish_count = state.progress.load(Ordering::SeqCst);
-        let cache_hits = state.cache_hits.load(Ordering::SeqCst);
-        let cache_misses = state.cache_misses.load(Ordering::SeqCst);
+        let fail_count = state.fail_count();
+        let finish_count = state.progress();
+        let final_total = state.total();
+        let cache_hits = state.cache_hits();
+        let cache_misses = state.cache_misses();
 
         let stats = Stats {
             started: finish_count,
             finished: finish_count.saturating_sub(fail_count),
             failed: fail_count,
-            skipped: total.saturating_sub(finish_count),
+            skipped: final_total.saturating_sub(finish_count),
             cache_hits,
             cache_misses,
             total_time: start.elapsed(),
@@ -807,31 +708,21 @@ impl Executor {
             stats.print(self.config.output_mode);
         }
 
-        // Emit build finished event for JSON mode
         if self.config.output_mode == OutputMode::Json {
             JsonEvent::BuildFinished {
                 success: fail_count == 0,
                 targets_built: finish_count,
-                targets_total: total,
-                duration_ms: stats.total_time.as_millis() as u64,
-                cache_hits: if cache_hits > 0 {
-                    Some(cache_hits)
-                } else {
-                    None
-                },
-                cache_misses: if cache_misses > 0 {
-                    Some(cache_misses)
-                } else {
-                    None
-                },
+                targets_total: final_total,
+                duration_ms: duration_to_u64_ms(stats.total_time),
+                cache_hits: (cache_hits > 0).then_some(cache_hits),
+                cache_misses: (cache_misses > 0).then_some(cache_misses),
             }
             .emit();
         }
 
-        // Write trace file if configured
         if let Some(ref trace_path) = self.config.trace_file {
             if let Err(e) = trace.write_to_file(trace_path) {
-                eprintln!("Warning: failed to write trace file: {}", e);
+                write_stderr_line(&format!("Warning: failed to write trace file: {e}"));
             } else {
                 info!("Trace written to {}", trace_path.display());
             }
@@ -842,378 +733,5 @@ impl Executor {
         } else {
             Ok(stats)
         }
-    }
-
-    fn explain_rebuild(&self, node: &Node) {
-        if !std::path::Path::new(&node.path).exists() {
-            println!("ninja explain: {} is missing", node.path);
-            return;
-        }
-
-        let output_mtime = std::path::Path::new(&node.path)
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok();
-
-        for dep in node.dirty_check_deps() {
-            let dep_mtime = std::path::Path::new(dep)
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok();
-
-            if let (Some(out_t), Some(dep_t)) = (output_mtime, dep_mtime) {
-                if dep_t > out_t {
-                    println!("ninja explain: {} is newer than {}", dep, node.path);
-                    return;
-                }
-            }
-        }
-    }
-}
-
-/// Execute a single node asynchronously.
-///
-/// Returns `Ok((path, executed, cache_key))` where:
-/// - `executed` is `true` if the command was run, `false` if restored from cache
-/// - `cache_key` is the action key if the command was executed
-///
-/// # Security Warning
-///
-/// Commands are executed via `sh -c` for shell compatibility with ninja build
-/// files. This means shell injection is possible if build rules contain untrusted
-/// input. Only use build files from trusted sources. Consider running rninja
-/// with `--dry-run` for untrusted projects.
-#[allow(clippy::too_many_arguments)]
-async fn execute_node_async(
-    path: &str,
-    outputs: &[String],
-    command: Option<&str>,
-    description: Option<&str>,
-    is_phony: bool,
-    depfile: &str,
-    rspfile: Option<&str>,
-    rspfile_content: Option<&str>,
-    idx: usize,
-    total: usize,
-    config: &Config,
-    state: &BuildState,
-) -> Result<bool, ExecError> {
-    // Skip phony targets
-    if is_phony {
-        return Ok(false);
-    }
-
-    let command = match command {
-        Some(cmd) => cmd,
-        None => return Ok(false),
-    };
-
-    state.record_cache_miss();
-
-    // Print status
-    match state.output_mode {
-        OutputMode::Human => {
-            let desc = description.unwrap_or(command);
-            if config.verbose {
-                println!("[{}/{}] {}", idx, total, command);
-            } else {
-                println!("[{}/{}] {}", idx, total, desc);
-            }
-            if let Err(e) = std::io::stdout().flush() {
-                debug!("Failed to flush stdout: {}", e);
-            }
-        }
-        OutputMode::Json => {
-            JsonEvent::TargetStarted {
-                target: path,
-                index: idx,
-                total,
-                command: if config.verbose { Some(command) } else { None },
-            }
-            .emit();
-        }
-    }
-
-    // Dry run - don't actually execute
-    if config.dry_run {
-        return Ok(false);
-    }
-
-    // Ensure parent directories exist for all outputs (matching stock Ninja)
-    for out in outputs {
-        if let Some(parent) = Path::new(out).parent() {
-            if !parent.as_os_str().is_empty() {
-                tokio::fs::create_dir_all(parent).await?;
-            }
-        }
-    }
-
-    // Write response file if needed
-    if let (Some(rsp), Some(content)) = (rspfile, rspfile_content) {
-        if let Some(parent) = Path::new(rsp).parent() {
-            if !parent.as_os_str().is_empty() {
-                tokio::fs::create_dir_all(parent).await?;
-            }
-        }
-        tokio::fs::write(rsp, content).await?;
-    }
-
-    let output = Command::from(runner::build_command(command))
-        .output()
-        .await?;
-
-    // Print output if any
-    if !output.stdout.is_empty() {
-        if let Err(e) = std::io::stdout().write_all(&output.stdout) {
-            debug!("Failed to write to stdout: {}", e);
-        }
-    }
-    if !output.stderr.is_empty() {
-        if let Err(e) = std::io::stderr().write_all(&output.stderr) {
-            debug!("Failed to write to stderr: {}", e);
-        }
-    }
-
-    // Parse depfile if present
-    if !depfile.is_empty() {
-        if let Ok(deps) = depfile::parse(depfile) {
-            debug!("Parsed depfile {}: {:?}", depfile, deps);
-        }
-    }
-
-    // Clean up response file
-    if let Some(rsp) = rspfile {
-        if let Err(e) = tokio::fs::remove_file(rsp).await {
-            tracing::warn!("Failed to clean up response file {}: {}", rsp, e);
-        }
-    }
-
-    if output.status.success() {
-        // Emit success event for JSON mode
-        if state.output_mode == OutputMode::Json {
-            JsonEvent::TargetFinished {
-                target: path,
-                index: idx,
-                total,
-                success: true,
-                error: None,
-            }
-            .emit();
-        }
-        Ok(true) // Command was executed
-    } else {
-        let code = output.status.code().unwrap_or(-1);
-        // Emit failure event for JSON mode
-        if state.output_mode == OutputMode::Json {
-            let error_msg = format!("exit code {}", code);
-            JsonEvent::TargetFinished {
-                target: path,
-                index: idx,
-                total,
-                success: false,
-                error: Some(&error_msg),
-            }
-            .emit();
-        }
-        Err(ExecError::CommandFailed {
-            command: command.to_string(),
-            code,
-        })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn consumers_wait_for_finished_inputs_but_skip_clean_ones() {
-        let state = BuildState::new(
-            2,
-            3,
-            &HashMap::new(),
-            OutputMode::Human,
-            Arc::new(BuildTrace::new(false)),
-        );
-        let deps = [
-            "main.o".to_string(),
-            "lib.a".to_string(),
-            "cached.o".to_string(),
-        ];
-        let work = HashSet::from(["lib.a".to_string(), "cached.o".to_string()]);
-        state.mark_completed("cached.o");
-        assert_eq!(state.blocking_dep(&deps, &work), Some("lib.a"));
-        state.mark_ready("lib.a");
-        assert_eq!(state.blocking_dep(&deps, &work), Some("lib.a"));
-        state.mark_running("lib.a");
-        assert_eq!(state.blocking_dep(&deps, &work), Some("lib.a"));
-        state.mark_completed("lib.a");
-        assert_eq!(state.blocking_dep(&deps, &work), None);
-    }
-
-    #[test]
-    fn stall_reports_blocked_targets_and_their_unfinished_inputs() {
-        let state = BuildState::new(
-            2,
-            5,
-            &HashMap::new(),
-            OutputMode::Human,
-            Arc::new(BuildTrace::new(false)),
-        );
-        let work = HashSet::from(["cache.o".to_string(), "lib.a".to_string()]);
-        state.mark_completed("cache.o");
-        let nodes = ["my app", "client", "server", "tool", "demo"].map(|path| Node {
-            path: path.into(),
-            deps: vec!["clean.o".into(), "cache.o".into(), "lib.a".into()],
-            ..Node::default()
-        });
-        let pending = nodes.iter().collect::<Vec<_>>();
-        assert_eq!(
-            state.stall_error(&pending[..1], &work).to_string(),
-            "build stalled: 'my app' waiting for 'lib.a'"
-        );
-        assert_eq!(
-            state.stall_error(&pending, &work).to_string(),
-            "build stalled: 'my app' waiting for 'lib.a', 'client' waiting for 'lib.a', 'server' waiting for 'lib.a' (2 more)"
-        );
-    }
-
-    #[test]
-    fn missing_object_rebuilds_library_and_binary_but_not_order_only_consumer() {
-        let dir = tempfile::tempdir().unwrap();
-        for file in ["main.o", "lib.a", "app"] {
-            std::fs::write(dir.path().join(file), "").unwrap();
-        }
-        let manifest = crate::parser::parse(&format!(
-            "dir = {}\n\
-             rule build_file\n  command = echo $out\n\
-             build $dir/lib.o: build_file\n\
-             build $dir/lib.a: build_file $dir/lib.o\n\
-             build $dir/main.o: build_file || $dir/lib.o\n\
-             build $dir/app: build_file $dir/main.o | $dir/lib.a\n\
-             default $dir/app\n",
-            dir.path().display().to_string().replace('$', "$$")
-        ))
-        .unwrap();
-        let graph = Graph::from_manifest(&manifest).unwrap();
-        let executor = Executor::new(Config {
-            dry_run: true,
-            cache_config: CacheConfig {
-                enabled: false,
-                cache_dir: dir.path().join("cache"),
-                ..Default::default()
-            },
-            ..Default::default()
-        });
-        let stats = executor.run(&graph, &[&manifest.defaults[0]]).unwrap();
-        assert_eq!(stats.finished, 3);
-    }
-
-    #[test]
-    fn multi_output_edge_runs_command_once_and_creates_parent_dirs() {
-        let dir = tempfile::tempdir().unwrap();
-        let d = dir.path().display().to_string().replace('$', "$$");
-        let manifest = crate::parser::parse(&format!(
-            "dir = {d}\n\
-             rule gen\n  command = sh -c 'echo x >> \"$dir/runs.txt\"; echo a > \"$dir/sub/a.out\"; echo b > \"$dir/sub/b.out\"'\n\
-             rule combine\n  command = sh -c 'cat \"$dir/sub/a.out\" \"$dir/sub/b.out\" > \"$dir/sub/final.out\"'\n\
-             build $dir/sub/a.out $dir/sub/b.out: gen\n\
-             build $dir/sub/final.out: combine $dir/sub/a.out $dir/sub/b.out\n\
-             default $dir/sub/final.out\n"
-        ))
-        .unwrap();
-        let graph = Graph::from_manifest(&manifest).unwrap();
-        let executor = Executor::new(Config {
-            cache_config: CacheConfig::disabled(),
-            ..Default::default()
-        });
-        let mut log = BuildLog::open(dir.path());
-        let stats = executor
-            .run_with_log(&graph, &[&manifest.defaults[0]], Some(&mut log))
-            .unwrap();
-        assert_eq!(stats.finished, 2);
-        let runs = std::fs::read_to_string(dir.path().join("runs.txt")).unwrap();
-        assert_eq!(
-            runs.lines().count(),
-            1,
-            "multi-output edge must execute once"
-        );
-        assert!(dir.path().join("sub/final.out").is_file());
-        assert!(dir.path().join(".ninja_log").is_file());
-    }
-
-    #[test]
-    fn depfile_header_and_command_hash_changes_trigger_rebuilds() {
-        let dir = tempfile::tempdir().unwrap();
-        let d = dir.path().display().to_string().replace('$', "$$");
-        let hdr = dir.path().join("foo.h");
-        let src = dir.path().join("foo.c");
-        let out = dir.path().join("foo.o");
-        let dep = dir.path().join("foo.o.d");
-        std::fs::write(&hdr, "#define X 1\n").unwrap();
-        std::fs::write(&src, "#include \"foo.h\"\n").unwrap();
-        let manifest_v1 = crate::parser::parse(&format!(
-            "dir = {d}\n\
-             rule cc\n  command = sh -c 'printf \"%s: %s %s\\n\" \"$dir/foo.o\" \"$dir/foo.c\" \"$dir/foo.h\" > \"$dir/foo.o.d\"; echo v1 > \"$dir/foo.o\"'\n  depfile = $out.d\n\
-             build $dir/foo.o: cc $dir/foo.c\n\
-             default $dir/foo.o\n"
-        ))
-        .unwrap();
-        let graph_v1 = Graph::from_manifest(&manifest_v1).unwrap();
-        let executor = Executor::new(Config {
-            cache_config: CacheConfig::disabled(),
-            ..Default::default()
-        });
-        let mut log = BuildLog::open(dir.path());
-        assert_eq!(
-            executor
-                .run_with_log(&graph_v1, &[&manifest_v1.defaults[0]], Some(&mut log))
-                .unwrap()
-                .finished,
-            1
-        );
-        let mut mcache = crate::buildlog::MtimeCache::new();
-        assert!(crate::buildlog::quick_uptodate_check(
-            &graph_v1,
-            &[&manifest_v1.defaults[0]],
-            &log,
-            &mut mcache
-        ));
-
-        // Modifying a command flag (without touching mtimes) must trigger rebuild via .ninja_log
-        let manifest_v2 = crate::parser::parse(&format!(
-            "dir = {d}\n\
-             rule cc\n  command = sh -c 'printf \"%s: %s %s\\n\" \"$dir/foo.o\" \"$dir/foo.c\" \"$dir/foo.h\" > \"$dir/foo.o.d\"; echo v2 > \"$dir/foo.o\"'\n  depfile = $out.d\n\
-             build $dir/foo.o: cc $dir/foo.c\n\
-             default $dir/foo.o\n"
-        ))
-        .unwrap();
-        let graph_v2 = Graph::from_manifest(&manifest_v2).unwrap();
-        let mut mcache2 = crate::buildlog::MtimeCache::new();
-        assert!(!crate::buildlog::quick_uptodate_check(
-            &graph_v2,
-            &[&manifest_v2.defaults[0]],
-            &log,
-            &mut mcache2
-        ));
-        assert_eq!(
-            executor
-                .run_with_log(&graph_v2, &[&manifest_v2.defaults[0]], Some(&mut log))
-                .unwrap()
-                .finished,
-            1
-        );
-        assert_eq!(std::fs::read_to_string(&out).unwrap().trim(), "v2");
-
-        // Removing a header listed in the depfile must invalidate up-to-date status
-        assert!(dep.is_file());
-        std::fs::remove_file(&hdr).unwrap();
-        let mut mcache3 = crate::buildlog::MtimeCache::new();
-        assert!(!crate::buildlog::quick_uptodate_check(
-            &graph_v2,
-            &[&manifest_v2.defaults[0]],
-            &log,
-            &mut mcache3
-        ));
     }
 }

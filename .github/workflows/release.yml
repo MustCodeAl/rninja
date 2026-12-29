@@ -43,6 +43,29 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
+      - name: Setup mise
+        uses: jdx/mise-action@52c224d3fd1306f28093070a2459b5ad26d3fcf7 # v5
+        with:
+          install: false
+          cache: false
+
+      - name: Install mold linker
+        env:
+          MISE_GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          mise use -g aqua:rui314/mold@latest
+          mold_bin="$(mise which mold)"
+          mkdir -p "$HOME/.local/bin"
+          ln -sf "$mold_bin" "$HOME/.local/bin/mold"
+          ln -sf "$mold_bin" "$HOME/.local/bin/ld.mold"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          {
+            echo 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold'
+            echo 'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold'
+          } >> "$GITHUB_ENV"
+          export PATH="$HOME/.local/bin:$PATH"
+          mold --version
+
       - name: Authenticate to crates.io
         id: crates-token
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
@@ -87,6 +110,32 @@ jobs:
       - name: Add target
         run: rustup target add ${{ matrix.target }}
 
+      - name: Setup mise (Linux)
+        if: runner.os == 'Linux'
+        uses: jdx/mise-action@52c224d3fd1306f28093070a2459b5ad26d3fcf7 # v5
+        with:
+          install: false
+          cache: false
+
+      - name: Install mold linker (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          MISE_GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          mise use -g aqua:rui314/mold@latest
+          mold_bin="$(mise which mold)"
+          mkdir -p "$HOME/.local/bin"
+          ln -sf "$mold_bin" "$HOME/.local/bin/mold"
+          ln -sf "$mold_bin" "$HOME/.local/bin/ld.mold"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          {
+            echo 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold'
+            echo 'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold'
+          } >> "$GITHUB_ENV"
+          export PATH="$HOME/.local/bin:$PATH"
+          mold --version
+
       - name: Install cross
         if: matrix.target == 'aarch64-unknown-linux-gnu'
         run: cargo install cross --git https://github.com/cross-rs/cross
@@ -94,7 +143,7 @@ jobs:
       - name: Build rninja
         run: |
           if [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
-            cross build --release --target ${{ matrix.target }}
+            env -u CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS cross build --release --target ${{ matrix.target }}
           else
             cargo build --release --target ${{ matrix.target }}
           fi
@@ -103,7 +152,7 @@ jobs:
       - name: Build rninja-cached
         run: |
           if [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
-            cross build --release --target ${{ matrix.target }} --bin rninja-cached
+            env -u CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS cross build --release --target ${{ matrix.target }} --bin rninja-cached
           else
             cargo build --release --target ${{ matrix.target }} --bin rninja-cached
           fi
@@ -112,7 +161,7 @@ jobs:
       - name: Create zip/tarball
         if: matrix.os != 'windows-latest'
         run: |
-          tar czf rninja-${{ steps.version.outputs.VERSION }}-${{ matrix.target }}.tar.gz -C target/${{ matrix.target }}/release rninja rninja-cached rninja-daemon
+          COPYFILE_DISABLE=1 tar czf rninja-${{ steps.version.outputs.VERSION }}-${{ matrix.target }}.tar.gz -C target/${{ matrix.target }}/release rninja rninja-cached rninja-daemon
 
       - name: Create zip
         if: matrix.os == 'windows-latest'

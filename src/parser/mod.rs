@@ -1,7 +1,10 @@
+pub(crate) mod depfile;
+pub mod dyndep;
 mod lexer;
 mod manifest;
 
 pub(crate) use lexer::expand;
+
 use lexer::PathReader;
 pub use manifest::{Build, Manifest, Pool, Rule};
 
@@ -9,12 +12,21 @@ use crate::error::ParseError;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-/// Parse a ninja build file and return the manifest
+/// Parse a ninja build file and return the manifest.
+///
+/// # Errors
+///
+/// Returns [`ParseError`] if the manifest contains invalid syntax, duplicate
+/// rules, or circular `include`/`subninja` directives.
 pub fn parse(content: &str) -> Result<Manifest, ParseError> {
     parse_with_base(content, None)
 }
 
-/// Parse a ninja build file with a base directory for includes
+/// Parse a ninja build file with a base directory for includes.
+///
+/// # Errors
+///
+/// Returns [`ParseError`] if `path` cannot be read or contains invalid Ninja syntax.
 pub fn parse_file(path: &Path) -> Result<Manifest, ParseError> {
     let content = std::fs::read_to_string(path).map_err(|e| ParseError::Syntax {
         line: 0,
@@ -124,6 +136,7 @@ impl<'a> Parser<'a> {
                     "rspfile" => rule.rspfile = Some(value.to_string()),
                     "rspfile_content" => rule.rspfile_content = Some(value.to_string()),
                     "pool" => rule.pool = Some(value.to_string()),
+                    "dyndep" => rule.dyndep = Some(value.to_string()),
                     _ => {
                         // Store unknown variables for later expansion
                         rule.variables.insert(key.to_string(), value.to_string());
@@ -165,8 +178,12 @@ impl<'a> Parser<'a> {
             }
         }
 
-        let mut paths = PathReader::new(line, line_number, &self.manifest.variables);
-        paths.locals = Some(&build.variables);
+        let mut paths = PathReader::new(
+            line,
+            line_number,
+            &self.manifest.variables,
+            Some(&build.variables),
+        );
         build.outputs = paths.read_paths()?;
         if paths.eat("|") {
             build.implicit_outputs = paths.read_paths()?;
@@ -185,13 +202,16 @@ impl<'a> Parser<'a> {
         if paths.eat("||") {
             build.order_only_deps = paths.read_paths()?;
         }
+        if paths.eat("|@") {
+            build.validations = paths.read_paths()?;
+        }
         paths.finish()?;
         self.manifest.builds.push(build);
         Ok(())
     }
 
     fn parse_default(&mut self, line: &str) -> Result<(), ParseError> {
-        let mut paths = PathReader::new(line, self.current_line, &self.manifest.variables);
+        let mut paths = PathReader::new(line, self.current_line, &self.manifest.variables, None);
         let targets = paths.read_paths()?;
         if targets.is_empty() {
             return Err(paths.error("expected target name"));
@@ -342,7 +362,7 @@ impl<'a> Parser<'a> {
     }
 
     fn include_path(&self, line: &str) -> Result<String, ParseError> {
-        let mut reader = PathReader::new(line, self.current_line, &self.manifest.variables);
+        let mut reader = PathReader::new(line, self.current_line, &self.manifest.variables, None);
         let mut paths = reader.read_paths()?;
         reader.finish()?;
         if paths.len() != 1 {
@@ -523,5 +543,90 @@ build $builddir/foo.o: cc foo.c
         let manifest = parse(content).unwrap();
         assert_eq!(manifest.variables.get("builddir"), Some(&"out".to_string()));
         assert_eq!(manifest.builds[0].outputs, vec!["out/foo.o"]);
+    }
+
+    #[test]
+    fn test_parse_validations_combined_and_standalone() {
+        let content = r#"
+valdir = checks
+rule cc
+    command = gcc -c $in -o $out
+
+build foo.o: cc foo.c | header.h || gen_dir |@ $valdir/lint.ok $valdir/fmt$ 1.ok
+build bar.o: cc bar.c|@bar.check
+"#;
+        let manifest = parse(content).unwrap();
+        assert_eq!(manifest.builds.len(), 2);
+
+        let first = &manifest.builds[0];
+        assert_eq!(first.inputs, vec!["foo.c"]);
+        assert_eq!(first.implicit_deps, vec!["header.h"]);
+        assert_eq!(first.order_only_deps, vec!["gen_dir"]);
+        assert_eq!(first.validations, vec!["checks/lint.ok", "checks/fmt 1.ok"]);
+
+        let second = &manifest.builds[1];
+        assert_eq!(second.inputs, vec!["bar.c"]);
+        assert!(second.implicit_deps.is_empty());
+        assert!(second.order_only_deps.is_empty());
+        assert_eq!(second.validations, vec!["bar.check"]);
+    }
+
+    #[test]
+    fn test_parse_validations_invalid_positions_rejected() {
+        assert!(parse("build foo.o |@ val: phony foo.c").is_err());
+        assert!(parse("build foo.o: phony foo.c |@ val | imp.h").is_err());
+        assert!(parse("build foo.o: phony foo.c |@ val || oo").is_err());
+    }
+
+    #[test]
+    fn test_parse_dyndep_rule_and_build_bindings() {
+        let content = r#"
+rule cxx
+    command = g++ -c $in -o $out
+    dyndep = $out.dd
+
+build a.o: cxx a.cpp || a.o.dd
+build b.o: cxx b.cpp || custom.dd
+    dyndep = custom.dd
+"#;
+        let manifest = parse(content).unwrap();
+        assert_eq!(manifest.rules["cxx"].dyndep.as_deref(), Some("$out.dd"));
+        assert_eq!(
+            manifest.builds[1]
+                .variables
+                .get("dyndep")
+                .map(String::as_str),
+            Some("custom.dd")
+        );
+    }
+
+    #[test]
+    fn test_parse_validations_empty_and_build_level_overrides() {
+        let content = r#"
+rule cxx
+    command = g++ -c $in -o $out
+    dyndep = $out.dd
+
+build a.o: cxx a.cpp |@
+    dyndep =
+    restat = 1
+"#;
+        let manifest = parse(content).unwrap();
+        assert_eq!(manifest.builds.len(), 1);
+        assert!(manifest.builds[0].validations.is_empty());
+        assert_eq!(
+            manifest.builds[0]
+                .variables
+                .get("dyndep")
+                .map(String::as_str),
+            Some("")
+        );
+        assert_eq!(
+            manifest.builds[0]
+                .variables
+                .get("restat")
+                .map(String::as_str),
+            Some("1")
+        );
     }
 }

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-29
+
+### Added
+- Ninja 1.10 `dyndep` dynamic dependencies: parses already-built and generated `dyndep` files (`ninja_dyndep_version = 1` / `1.0`), discovers and schedules dynamic `extra_implicit_inputs` with cycle detection, registers `extra_implicit_outputs` with duplicate-output validation, honors `restat = 1` pruning, and integrates dynamic inputs/outputs into `quick_uptodate_check`, `Node::needs_rebuild`, `.ninja_log`, and cache keys.
+- Ninja 1.11 `|@` validation targets: parses validation syntax on build edges, schedules reachable validations in parallel without blocking validated edges or downstream consumers, fails the build when any validation fails, and checks validations in `quick_uptodate_check`.
+
+### Changed
+- Bump reported Ninja compatibility version (`--version` / `-t version`) from `1.9.0` to `1.11.1`.
+- Configure Linux Rust CI and release workflow jobs to link with `mold` installed via `mise`.
+
 ## [0.1.5] - 2026-12-28
 
 ### Fixed

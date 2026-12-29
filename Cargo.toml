@@ -1,6 +1,6 @@
 [package]
 name = "rninja"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 description = "A drop-in replacement for Ninja with caching and improved scheduling"
 license = "MIT"
@@ -14,7 +14,7 @@ categories = ["development-tools::build-utils"]
 
 [dependencies]
 # Async runtime
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "process", "fs", "time"] }
 
 # CLI
 clap = { version = "4", features = ["derive"] }
@@ -28,15 +28,12 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Async utilities
 futures = "0.3"
-async-trait = "0.1"
 
 # Utilities
 thiserror = "2"
 anyhow = "1"
-memmap2 = "0.9"
 blake3 = "1"
 parking_lot = "0.12"
-dashmap = "6"
 num_cpus = "1"
 rayon = "1"
 
@@ -53,14 +50,8 @@ console = "0.15"
 nng = "1.0"
 rmp-serde = "1"
 
-# Rate limiting and backpressure
-governor = "0.6"
-
 # Client identification
 hostname = "0.4"
-
-# Time handling
-chrono = { version = "0.4", features = ["serde"] }
 
 # File watching (daemon)
 notify = { version = "6", default-features = false, features = ["macos_fsevent"] }
@@ -98,3 +89,13 @@ path = "src/bin/rninja-cached.rs"
 [[bin]]
 name = "rninja-daemon"
 path = "src/bin/rninja-daemon.rs"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"

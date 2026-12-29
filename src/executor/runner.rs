@@ -21,13 +21,19 @@ pub(super) fn build_command(cmd: &str) -> Command {
     command
 }
 
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "public helper retained for synchronous runner callers"
+)]
 /// Run a shell command and capture output
 pub fn run_command(cmd: &str) -> io::Result<Output> {
     build_command(cmd).output()
 }
 
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "public helper retained for streaming runner callers"
+)]
 /// Run a shell command, streaming output to stdout/stderr.
 ///
 /// Returns the exit code on success, or an error if:
@@ -45,7 +51,7 @@ pub fn run_command_streaming(cmd: &str) -> io::Result<i32> {
     }
 }
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "public helper retained for PATH lookup callers")]
 /// Check if a command exists on PATH.
 ///
 /// Returns `true` if the command exists, `false` if it doesn't,

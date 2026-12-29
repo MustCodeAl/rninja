@@ -1,13 +1,38 @@
 use clap::Parser;
+use thiserror::Error;
 
 use crate::graph::{DupeEdgeAction, GraphOptions};
 
+/// Errors raised while validating `-d` debug modes or `-w` warning flags.
+#[derive(Error, Debug, Clone, PartialEq, Eq)]
+pub enum CliError {
+    /// Unknown `-d` debugging mode name.
+    #[error("unknown debug setting '{mode}'")]
+    UnknownDebugMode {
+        /// Unrecognized debug setting passed to `-d`.
+        mode: String,
+    },
+    /// Unknown `-w` warning flag name.
+    #[error("unknown warning flag '{flag}'")]
+    UnknownWarningFlag {
+        /// Unrecognized flag passed to `-w`.
+        flag: String,
+    },
+    /// Recognized `-w` warning flag that `rninja` intentionally rejects.
+    #[error("warning flag '{flag}' is not supported: {reason}")]
+    UnsupportedWarningFlag {
+        /// Flag passed to `-w`.
+        flag: &'static str,
+        /// Explanation of why the flag is rejected.
+        reason: &'static str,
+    },
+}
+
 /// Highest Ninja manifest version whose features `rninja` implements.
 ///
-/// Satisfies CMake (`>= 1.3`, `console` pool `>= 1.5`) and Meson (`>= 1.8.2`)
-/// without advertising unsupported Ninja 1.10+ (`dyndep`) or 1.11+ (`|@`
-/// validations) features.
-pub const NINJA_COMPAT_VERSION: &str = "1.9.0";
+/// Satisfies CMake (`>= 1.3`, `console` pool `>= 1.5`, C++20 modules `dyndep`
+/// `>= 1.10`), Meson (`>= 1.8.2`), and Ninja 1.11 `|@` validation targets.
+pub const NINJA_COMPAT_VERSION: &str = "1.11.1";
 
 /// rninja - a drop-in replacement for Ninja with caching
 #[derive(Parser, Debug)]
@@ -115,13 +140,20 @@ pub fn debug_modes_list() -> String {
 impl Cli {
     /// Check the `-d` modes: `list` asks for the list, and any mode not in
     /// [`DEBUG_MODES`] is an error with Ninja's message.
-    pub fn debug_request(&self) -> Result<DebugRequest, String> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::UnknownDebugMode`] if any `-d` argument is not listed
+    /// in [`DEBUG_MODES`] and is not `"list"`.
+    pub fn debug_request(&self) -> Result<DebugRequest, CliError> {
         let mut request = DebugRequest::Run;
         for mode in &self.debug {
             if mode == "list" {
                 request = DebugRequest::List;
             } else if !DEBUG_MODES.iter().any(|(known, _)| known == mode) {
-                return Err(format!("unknown debug setting '{}'", mode));
+                return Err(CliError::UnknownDebugMode {
+                    mode: mode.to_owned(),
+                });
             }
         }
         Ok(request)
@@ -156,7 +188,12 @@ impl Cli {
     /// Check the `-w` flags in order, as Ninja does: `list` asks for the
     /// list, a later `dupbuild=` overrides an earlier one, and any other
     /// flag is an error naming it.
-    pub fn warning_request(&self) -> Result<WarningRequest, String> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::UnsupportedWarningFlag`] for `phonycycle=warn` or
+    /// [`CliError::UnknownWarningFlag`] for any unrecognized `-w` flag.
+    pub fn warning_request(&self) -> Result<WarningRequest, CliError> {
         let mut options = GraphOptions::default();
         for flag in &self.warnings {
             match flag.as_str() {
@@ -167,11 +204,16 @@ impl Cli {
                 // a dependency cycle, which is what phonycycle=err asks for.
                 "phonycycle=err" => {}
                 "phonycycle=warn" => {
-                    return Err("warning flag 'phonycycle=warn' is not supported: rninja \
-                         always reports a phony target that names itself as a dependency cycle"
-                        .to_string())
+                    return Err(CliError::UnsupportedWarningFlag {
+                        flag: "phonycycle=warn",
+                        reason: "rninja always reports a phony target that names itself as a dependency cycle",
+                    });
                 }
-                other => return Err(format!("unknown warning flag '{}'", other)),
+                other => {
+                    return Err(CliError::UnknownWarningFlag {
+                        flag: other.to_owned(),
+                    });
+                }
             }
         }
         Ok(WarningRequest::Run(options))
@@ -285,10 +327,14 @@ mod tests {
     #[test]
     fn unknown_debug_mode_is_an_error() {
         let cli = parse(&["-d", "explain", "-d", "explian"]);
+        let err = cli.debug_request().unwrap_err();
         assert_eq!(
-            cli.debug_request(),
-            Err("unknown debug setting 'explian'".to_string())
+            err,
+            CliError::UnknownDebugMode {
+                mode: "explian".to_string(),
+            }
         );
+        assert_eq!(err.to_string(), "unknown debug setting 'explian'");
     }
 
     #[test]
@@ -297,7 +343,7 @@ mod tests {
         assert_eq!(cli.debug_request(), Ok(DebugRequest::Run));
     }
 
-    fn run_with(action: DupeEdgeAction) -> Result<WarningRequest, String> {
+    fn run_with(action: DupeEdgeAction) -> Result<WarningRequest, CliError> {
         Ok(WarningRequest::Run(GraphOptions {
             dupe_edge_action: action,
         }))
@@ -336,10 +382,14 @@ mod tests {
     fn warning_flag_is_not_a_log_file_path() {
         // -w used to be "--log FILE"; the long form is gone.
         assert!(Cli::try_parse_from(["rninja", "--log", "build.log"]).is_err());
+        let err = parse(&["-w", "build.log"]).warning_request().unwrap_err();
         assert_eq!(
-            parse(&["-w", "build.log"]).warning_request(),
-            Err("unknown warning flag 'build.log'".to_string())
+            err,
+            CliError::UnknownWarningFlag {
+                flag: "build.log".to_string(),
+            }
         );
+        assert_eq!(err.to_string(), "unknown warning flag 'build.log'");
     }
 
     #[test]
@@ -371,10 +421,14 @@ mod tests {
     #[test]
     fn unknown_warning_flag_is_an_error_naming_it() {
         let cli = parse(&["-w", "dupbuild=err", "-w", "dupbuld=warn"]);
+        let err = cli.warning_request().unwrap_err();
         assert_eq!(
-            cli.warning_request(),
-            Err("unknown warning flag 'dupbuld=warn'".to_string())
+            err,
+            CliError::UnknownWarningFlag {
+                flag: "dupbuld=warn".to_string(),
+            }
         );
+        assert_eq!(err.to_string(), "unknown warning flag 'dupbuld=warn'");
     }
 
     #[test]
@@ -382,13 +436,14 @@ mod tests {
         let err = parse(&["-w", "phonycycle=warn"])
             .warning_request()
             .unwrap_err();
-        assert!(err.contains("'phonycycle=warn'"), "{err}");
+        assert!(err.to_string().contains("'phonycycle=warn'"), "{err}");
     }
 
     #[test]
     fn version_flag_prints_bare_ninja_compat_version() {
         let cli = parse(&["--version"]);
         assert!(cli.version);
+        assert_eq!(NINJA_COMPAT_VERSION, "1.11.1");
         assert_eq!(cli.version_output(), format!("{NINJA_COMPAT_VERSION}\n"));
     }
 

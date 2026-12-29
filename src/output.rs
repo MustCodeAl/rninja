@@ -70,8 +70,9 @@ impl<'a> JsonEvent<'a> {
     pub fn emit(&self) {
         if let Ok(json) = serde_json::to_string(self) {
             let mut stdout = std::io::stdout().lock();
-            let _ = writeln!(stdout, "{}", json);
-            let _ = stdout.flush();
+            if let Err(err) = writeln!(stdout, "{json}").and_then(|()| stdout.flush()) {
+                tracing::debug!(error = %err, "failed to emit json event to stdout");
+            }
         }
     }
 }
@@ -238,7 +239,7 @@ pub struct ProgressHandle {
     styles: Styles,
     total: usize,
     built: Arc<AtomicUsize>,
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "retained for TTY-aware progress formatting")]
     is_tty: bool,
     verbose: bool,
     enabled: Arc<AtomicBool>,

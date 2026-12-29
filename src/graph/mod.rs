@@ -4,7 +4,7 @@ pub use node::Node;
 
 use crate::error::GraphError;
 use crate::parser::{Build, Manifest, Rule};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 
 /// Hash a command string for quick comparison
@@ -21,8 +21,14 @@ fn without_positions(list: &[String], offset: usize, positions: &[usize]) -> Vec
     list.iter()
         .enumerate()
         .filter(|(i, _)| !positions.contains(&(offset + i)))
-        .map(|(_, item)| item.clone())
+        .map(|(_, item)| item.to_owned())
         .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuoteMode {
+    Raw,
+    ShellQuoted,
 }
 
 /// The build graph - a DAG of nodes representing build targets
@@ -30,11 +36,6 @@ fn without_positions(list: &[String], offset: usize, positions: &[usize]) -> Vec
 pub struct Graph {
     /// All nodes indexed by output path
     nodes: HashMap<String, Node>,
-    /// Rules from the manifest
-    #[allow(dead_code)]
-    rules: HashMap<String, Rule>,
-    /// Global variables for expansion
-    variables: HashMap<String, String>,
     /// Pool depths for parallelism limiting
     pools: HashMap<String, usize>,
     /// Warnings raised while building the graph, for the caller to print
@@ -58,24 +59,33 @@ pub struct GraphOptions {
 }
 
 impl Graph {
-    /// Build a graph from a parsed manifest with the default options
+    /// Build a graph from a parsed manifest with the default options.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GraphError`] on duplicate outputs, invalid bindings, missing
+    /// `dyndep` inputs, or dependency cycles.
     pub fn from_manifest(manifest: &Manifest) -> Result<Self, GraphError> {
         Self::from_manifest_with_options(manifest, GraphOptions::default())
     }
 
-    /// Build a graph from a parsed manifest
+    /// Build a graph from a parsed manifest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GraphError`] on duplicate outputs (when
+    /// [`DupeEdgeAction::Error`] is set), invalid bindings, missing `dyndep`
+    /// inputs, or dependency cycles.
     pub fn from_manifest_with_options(
         manifest: &Manifest,
         options: GraphOptions,
     ) -> Result<Self, GraphError> {
         let mut graph = Self {
             nodes: HashMap::new(),
-            rules: manifest.rules.clone(),
-            variables: manifest.variables.clone(),
             pools: manifest
                 .pools
                 .iter()
-                .map(|(k, v)| (k.clone(), v.depth))
+                .map(|(k, v)| (k.to_owned(), v.depth))
                 .collect(),
             warnings: Vec::new(),
         };
@@ -124,58 +134,104 @@ impl Graph {
             };
 
             let rule = manifest.rules.get(&build.rule);
-            let expand = |s: Option<&String>, quote| {
-                s.map(|s| graph.expand_var(s, build, rule, quote))
+            let expand = |s: Option<&String>, quoting: QuoteMode| {
+                s.map(|s| expand_var(s, build, rule, &manifest.variables, quoting))
                     .transpose()
             };
-            let command = expand(rule.and_then(|r| r.command.as_ref()), true)?;
-            let description = expand(rule.and_then(|r| r.description.as_ref()), true)?;
-            let depfile = expand(rule.and_then(|r| r.depfile.as_ref()), false)?.unwrap_or_default();
-            let rspfile = expand(rule.and_then(|r| r.rspfile.as_ref()), false)?;
-            let rspfile_content = expand(rule.and_then(|r| r.rspfile_content.as_ref()), true)?;
+            let command = expand(
+                rule.and_then(|r| r.command.as_ref()),
+                QuoteMode::ShellQuoted,
+            )?;
+            let description = expand(
+                rule.and_then(|r| r.description.as_ref()),
+                QuoteMode::ShellQuoted,
+            )?;
+            let depfile =
+                expand(rule.and_then(|r| r.depfile.as_ref()), QuoteMode::Raw)?.unwrap_or_default();
+            let rspfile = expand(rule.and_then(|r| r.rspfile.as_ref()), QuoteMode::Raw)?;
+            let rspfile_content = expand(
+                rule.and_then(|r| r.rspfile_content.as_ref()),
+                QuoteMode::ShellQuoted,
+            )?;
+            let dyndep = if let Some(val) = build.variables.get("dyndep") {
+                if val.is_empty() {
+                    None
+                } else {
+                    Some(val.to_owned())
+                }
+            } else {
+                expand(rule.and_then(|r| r.dyndep.as_ref()), QuoteMode::Raw)?
+                    .filter(|s| !s.is_empty())
+            };
+            let restat = build.variables.get("restat").map_or_else(
+                || rule.is_some_and(|r| r.restat),
+                |v| matches!(v.trim(), "1" | "true"),
+            );
 
             // Pre-compute command hash for fast up-to-date checking
-            let command_hash = command.as_ref().map(|c| hash_command(c)).unwrap_or(0);
+            let command_hash = command.as_ref().map_or(0, |c| hash_command(c));
 
+            let deps: Vec<String> = build.all_deps().map(str::to_string).collect();
             let all_outputs: Vec<String> = build.all_outputs().map(str::to_string).collect();
-            for output in &all_outputs {
-                let node = Node {
-                    path: output.clone(),
-                    command: command.clone(),
+            if let Some(ref dd) = dyndep {
+                if let Some(primary_output) = all_outputs.first() {
+                    if !deps.iter().any(|dep| dep == dd) {
+                        return Err(GraphError::DyndepNotAnInput {
+                            dyndep: dd.to_owned(),
+                            output: primary_output.to_owned(),
+                        });
+                    }
+                }
+            }
+
+            if let Some((last, rest)) = all_outputs.split_last() {
+                let last_key = last.to_owned();
+                let rest_paths: Vec<String> = rest.to_vec();
+                let base = Node {
+                    path: last.to_owned(),
+                    command,
                     command_hash,
-                    description: description.clone(),
-                    deps: build.all_deps().map(|s| s.to_string()).collect(),
+                    description,
+                    deps,
                     order_only_count: build.order_only_deps.len(),
-                    rule: build.rule.clone(),
+                    rule: build.rule.to_owned(),
                     is_phony: build.rule == "phony",
                     is_source: false,
-                    restat: rule.map(|r| r.restat).unwrap_or(false),
-                    depfile: depfile.clone(),
-                    pool: rule.and_then(|r| r.pool.clone()),
-                    generator: rule.map(|r| r.generator).unwrap_or(false),
-                    rspfile: rspfile.clone(),
-                    rspfile_content: rspfile_content.clone(),
+                    restat,
+                    depfile,
+                    pool: rule.and_then(|r| r.pool.as_deref().map(str::to_owned)),
+                    generator: rule.is_some_and(|r| r.generator),
+                    rspfile,
+                    rspfile_content,
                     edge_id,
-                    all_outputs: all_outputs.clone(),
+                    all_outputs,
+                    validations: build.validations.to_vec(),
+                    dyndep,
                 };
-
-                graph.nodes.insert(output.clone(), node);
+                for output in rest_paths {
+                    let mut node = base.clone();
+                    node.path = output.to_owned();
+                    graph.nodes.insert(output, node);
+                }
+                graph.nodes.insert(last_key, base);
             }
         }
 
         // Second pass: create implicit nodes for source files (files with no build rule)
-        let mut source_files = HashSet::new();
+        let mut source_files: Vec<String> = Vec::new();
+        let mut seen_sources: HashSet<&str> = HashSet::new();
         for node in graph.nodes.values() {
-            for dep in &node.deps {
-                if !graph.nodes.contains_key(dep) {
-                    source_files.insert(dep.clone());
+            for dep in node.deps.iter().chain(node.validations.iter()) {
+                if !graph.nodes.contains_key(dep) && seen_sources.insert(dep.as_str()) {
+                    source_files.push(dep.to_owned());
                 }
             }
         }
 
         for source in source_files {
+            let key = source.to_owned();
             graph.nodes.insert(
-                source.clone(),
+                key,
                 Node {
                     path: source,
                     is_source: true,
@@ -211,23 +267,50 @@ impl Graph {
         self.pools.clone()
     }
 
-    /// Get nodes in topological order for given targets
+    /// Get nodes in topological order for given targets, including any `|@`
+    /// validation targets reachable from them without adding blocking edges.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GraphError::UnknownTarget`] if any requested target is missing
+    /// from the graph, or [`GraphError::Cycle`] if a dependency cycle exists.
     pub fn topo_order(&self, targets: &[&str]) -> Result<Vec<&Node>, GraphError> {
         let mut result = Vec::new();
-        let mut visited = HashSet::new();
-        let mut in_stack = HashSet::new();
+        let mut visited: HashSet<&str> = HashSet::new();
+        let mut in_stack: HashSet<&str> = HashSet::new();
+        let mut validation_queue: VecDeque<&str> = VecDeque::new();
 
-        for target in targets {
-            self.topo_visit(target, &mut visited, &mut in_stack, &mut result)?;
+        for &target in targets {
+            self.topo_visit(
+                target,
+                &mut visited,
+                &mut in_stack,
+                &mut result,
+                &mut validation_queue,
+            )?;
+        }
+
+        while let Some(validation) = validation_queue.pop_front() {
+            self.topo_visit(
+                validation,
+                &mut visited,
+                &mut in_stack,
+                &mut result,
+                &mut validation_queue,
+            )?;
         }
 
         Ok(result)
     }
 
-    /// Get topological order as paths (for compatibility)
+    /// Get topological order as paths (for compatibility).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GraphError::UnknownTarget`] or [`GraphError::Cycle`] from [`Self::topo_order`].
     pub fn topological_order(&self, targets: &[&str]) -> Result<Vec<String>, GraphError> {
         let nodes = self.topo_order(targets)?;
-        Ok(nodes.iter().map(|n| n.path.clone()).collect())
+        Ok(nodes.iter().map(|n| n.path.to_owned()).collect())
     }
 
     /// Get all built outputs (non-source nodes)
@@ -241,34 +324,35 @@ impl Graph {
 
     /// Find the shortest path between two nodes
     pub fn find_path(&self, from: &str, to: &str) -> Option<Vec<String>> {
-        use std::collections::VecDeque;
+        if from == to {
+            return Some(vec![to.to_owned()]);
+        }
+        let start = self.nodes.get(from)?.path.as_str();
+        let mut queue: VecDeque<&str> = VecDeque::new();
+        let mut visited: HashSet<&str> = HashSet::new();
+        let mut parent: HashMap<&str, &str> = HashMap::new();
 
-        let mut queue = VecDeque::new();
-        let mut visited = HashSet::new();
-        let mut parent: HashMap<String, String> = HashMap::new();
-
-        queue.push_back(from.to_string());
-        visited.insert(from.to_string());
+        queue.push_back(start);
+        visited.insert(start);
 
         while let Some(current) = queue.pop_front() {
             if current == to {
-                // Reconstruct path
-                let mut path = vec![to.to_string()];
-                let mut node = to.to_string();
-                while let Some(p) = parent.get(&node) {
-                    path.push(p.clone());
-                    node = p.clone();
+                let mut path = vec![current.to_owned()];
+                let mut cursor = current;
+                while let Some(&p) = parent.get(cursor) {
+                    path.push(p.to_owned());
+                    cursor = p;
                 }
                 path.reverse();
                 return Some(path);
             }
 
-            if let Some(n) = self.nodes.get(&current) {
+            if let Some(n) = self.nodes.get(current) {
                 for dep in &n.deps {
-                    if !visited.contains(dep) {
-                        visited.insert(dep.clone());
-                        parent.insert(dep.clone(), current.clone());
-                        queue.push_back(dep.clone());
+                    let dep_str = dep.as_str();
+                    if visited.insert(dep_str) {
+                        parent.insert(dep_str, current);
+                        queue.push_back(dep_str);
                     }
                 }
             }
@@ -334,9 +418,10 @@ impl Graph {
     fn topo_visit<'a>(
         &'a self,
         target: &str,
-        visited: &mut HashSet<String>,
-        in_stack: &mut HashSet<String>,
+        visited: &mut HashSet<&'a str>,
+        in_stack: &mut HashSet<&'a str>,
         result: &mut Vec<&'a Node>,
+        validation_queue: &mut VecDeque<&'a str>,
     ) -> Result<(), GraphError> {
         if visited.contains(target) {
             return Ok(());
@@ -344,7 +429,7 @@ impl Graph {
 
         if in_stack.contains(target) {
             return Err(GraphError::Cycle {
-                target: target.to_string(),
+                target: target.to_owned(),
             });
         }
 
@@ -352,38 +437,45 @@ impl Graph {
             .nodes
             .get(target)
             .ok_or_else(|| GraphError::UnknownTarget {
-                target: target.to_string(),
+                target: target.to_owned(),
             })?;
 
-        in_stack.insert(target.to_string());
+        let path = node.path.as_str();
+        in_stack.insert(path);
 
         for dep in &node.deps {
-            self.topo_visit(dep, visited, in_stack, result)?;
+            self.topo_visit(dep.as_str(), visited, in_stack, result, validation_queue)?;
         }
 
-        in_stack.remove(target);
-        visited.insert(target.to_string());
+        in_stack.remove(path);
+        visited.insert(path);
         result.push(node);
+
+        for validation in &node.validations {
+            if !visited.contains(validation.as_str()) {
+                validation_queue.push_back(validation.as_str());
+            }
+        }
 
         Ok(())
     }
 
     fn check_cycles(&self) -> Result<(), GraphError> {
-        let mut visited = HashSet::new();
-        let mut in_stack = HashSet::new();
+        let mut visited: HashSet<&str> = HashSet::new();
+        let mut in_stack: HashSet<&str> = HashSet::new();
 
         for path in self.nodes.keys() {
-            self.check_cycles_visit(path, &mut visited, &mut in_stack)?;
+            self.check_cycles_visit(path.as_str(), &mut visited, &mut in_stack)?;
         }
 
         Ok(())
     }
 
-    fn check_cycles_visit(
-        &self,
-        path: &str,
-        visited: &mut HashSet<String>,
-        in_stack: &mut HashSet<String>,
+    fn check_cycles_visit<'a>(
+        &'a self,
+        path: &'a str,
+        visited: &mut HashSet<&'a str>,
+        in_stack: &mut HashSet<&'a str>,
     ) -> Result<(), GraphError> {
         if visited.contains(path) {
             return Ok(());
@@ -391,63 +483,63 @@ impl Graph {
 
         if in_stack.contains(path) {
             return Err(GraphError::Cycle {
-                target: path.to_string(),
+                target: path.to_owned(),
             });
         }
 
-        in_stack.insert(path.to_string());
+        in_stack.insert(path);
 
         if let Some(node) = self.nodes.get(path) {
             for dep in &node.deps {
-                self.check_cycles_visit(dep, visited, in_stack)?;
+                self.check_cycles_visit(dep.as_str(), visited, in_stack)?;
             }
         }
 
         in_stack.remove(path);
-        visited.insert(path.to_string());
+        visited.insert(path);
 
         Ok(())
     }
+}
 
-    /// Evaluate rule bindings once. An unbound name contributes no text.
-    fn expand_var(
-        &self,
-        s: &str,
-        build: &Build,
-        rule: Option<&Rule>,
-        quote: bool,
-    ) -> Result<String, GraphError> {
-        crate::parser::expand(s, |key, result| {
-            let paths = match key {
-                "in" | "in_newline" => &build.inputs[..],
-                "out" => &build.outputs[..],
-                "first_input" => &build.inputs[..build.inputs.len().min(1)],
-                "first_output" => &build.outputs[..build.outputs.len().min(1)],
-                _ => {
-                    if let Some(value) = build
-                        .variables
-                        .get(key)
-                        .or_else(|| rule.and_then(|r| r.variables.get(key)))
-                        .or_else(|| self.variables.get(key))
-                    {
-                        result.push_str(value);
-                    }
-                    return;
+/// Evaluate rule bindings once. An unbound name contributes no text.
+fn expand_var(
+    s: &str,
+    build: &Build,
+    rule: Option<&Rule>,
+    globals: &HashMap<String, String>,
+    quoting: QuoteMode,
+) -> Result<String, GraphError> {
+    crate::parser::expand(s, |key, result| {
+        let paths = match key {
+            "in" | "in_newline" => &build.inputs[..],
+            "out" => &build.outputs[..],
+            "first_input" => &build.inputs[..build.inputs.len().min(1)],
+            "first_output" => &build.outputs[..build.outputs.len().min(1)],
+            _ => {
+                if let Some(value) = build
+                    .variables
+                    .get(key)
+                    .or_else(|| rule.and_then(|r| r.variables.get(key)))
+                    .or_else(|| globals.get(key))
+                {
+                    result.push_str(value);
                 }
-            };
-            for (index, path) in paths.iter().enumerate() {
-                if index > 0 {
-                    result.push(if key == "in_newline" { '\n' } else { ' ' });
-                }
-                if quote {
-                    append_quoted_path(result, path);
-                } else {
-                    result.push_str(path);
-                }
+                return;
             }
-        })
-        .map_err(GraphError::InvalidBinding)
-    }
+        };
+        for (index, path) in paths.iter().enumerate() {
+            if index > 0 {
+                result.push(if key == "in_newline" { '\n' } else { ' ' });
+            }
+            if quoting == QuoteMode::ShellQuoted {
+                append_quoted_path(result, path);
+            } else {
+                result.push_str(path);
+            }
+        }
+    })
+    .map_err(GraphError::InvalidBinding)
 }
 
 #[cfg(windows)]
@@ -695,5 +787,111 @@ build c a: second y
         let manifest = parser::parse("rule cc\n    command = cc\nbuild a: cc b\n").unwrap();
         let graph = Graph::from_manifest_with_options(&manifest, warn_on_duplicates()).unwrap();
         assert!(graph.warnings().is_empty());
+    }
+
+    #[test]
+    fn validations_included_in_topo_order_without_blocking_or_false_cycles() {
+        let content = r#"
+rule cc
+    command = gcc -c $in -o $out
+rule link
+    command = gcc $in -o $out
+rule lint
+    command = lint $in > $out
+
+build foo.o: cc foo.c |@ foo.lint raw_val
+build foo.lint: lint foo.o |@ transitive.check
+build transitive.check: lint foo.c
+build app: link foo.o
+"#;
+        let manifest = parser::parse(content).unwrap();
+        let graph = Graph::from_manifest(&manifest).unwrap();
+
+        // Source validation nodes are materialized automatically
+        assert!(graph.get_node("raw_val").is_some_and(|n| n.is_source));
+
+        let order = graph.topological_order(&["app"]).unwrap();
+        let pos = |name: &str| order.iter().position(|p| p == name).unwrap();
+        assert!(pos("foo.c") < pos("foo.o"));
+        assert!(pos("foo.o") < pos("app"));
+        assert!(pos("foo.o") < pos("foo.lint"));
+        assert!(order.iter().any(|p| p == "transitive.check"));
+        assert!(order.iter().any(|p| p == "raw_val"));
+
+        // `foo.o` and `app` must not depend on `foo.lint`
+        let foo_deps = &graph.get_node("foo.o").unwrap().deps;
+        let app_deps = &graph.get_node("app").unwrap().deps;
+        assert!(!foo_deps.contains(&"foo.lint".to_string()));
+        assert!(!app_deps.contains(&"foo.lint".to_string()));
+    }
+
+    #[test]
+    fn dyndep_must_be_input_or_order_only_dep() {
+        let missing_dep = r#"
+rule cxx
+    command = g++ -c $in -o $out
+build foo.o: cxx foo.cpp
+    dyndep = foo.dd
+"#;
+        let manifest = parser::parse(missing_dep).unwrap();
+        assert!(matches!(
+            Graph::from_manifest(&manifest),
+            Err(GraphError::DyndepNotAnInput { ref dyndep, ref output }) if dyndep == "foo.dd" && output == "foo.o"
+        ));
+
+        let only_validation = r#"
+rule cxx
+    command = g++ -c $in -o $out
+build foo.o: cxx foo.cpp |@ foo.dd
+    dyndep = foo.dd
+"#;
+        let manifest = parser::parse(only_validation).unwrap();
+        assert!(matches!(
+            Graph::from_manifest(&manifest),
+            Err(GraphError::DyndepNotAnInput { .. })
+        ));
+
+        let valid = r#"
+rule cxx
+    command = g++ -c $in -o $out
+    dyndep = $out.dd
+build a.o: cxx a.cpp || a.o.dd
+build b.o: cxx b.cpp | custom.dd
+    dyndep = custom.dd
+"#;
+        let manifest = parser::parse(valid).unwrap();
+        let graph = Graph::from_manifest(&manifest).unwrap();
+        assert_eq!(
+            graph.get_node("a.o").unwrap().dyndep.as_deref(),
+            Some("a.o.dd")
+        );
+        assert_eq!(
+            graph.get_node("b.o").unwrap().dyndep.as_deref(),
+            Some("custom.dd")
+        );
+    }
+
+    #[test]
+    fn dyndep_accepts_explicit_input_empty_override_and_build_restat() {
+        let content = r#"
+rule cxx
+    command = g++ -c $in -o $out
+    dyndep = $out.dd
+
+build explicit.o: cxx explicit.dd
+    dyndep = explicit.dd
+build cleared.o: cxx cleared.cpp
+    dyndep =
+    restat = 1
+"#;
+        let manifest = parser::parse(content).unwrap();
+        let graph = Graph::from_manifest(&manifest).unwrap();
+        assert_eq!(
+            graph.get_node("explicit.o").unwrap().dyndep.as_deref(),
+            Some("explicit.dd")
+        );
+        let cleared = graph.get_node("cleared.o").unwrap();
+        assert_eq!(cleared.dyndep, None);
+        assert!(cleared.restat);
     }
 }

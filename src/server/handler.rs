@@ -25,7 +25,7 @@ fn is_valid_hash(hash: &str) -> bool {
 pub struct CacheServer {
     config: ServerConfig,
     db: sled::Db,
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "holds blob store handle for server lifetime")]
     blobs: BlobStore,
     auth: TokenValidator,
     stats: Arc<ServerStats>,
@@ -392,7 +392,7 @@ impl CacheServer {
         if !is_valid_hash(hash) {
             return None;
         }
-        let prefix = if hash.len() >= 2 { &hash[..2] } else { hash };
+        let prefix = hash.get(..2).unwrap_or(hash);
         Some(
             self.config
                 .storage_dir
