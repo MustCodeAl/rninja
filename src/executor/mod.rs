@@ -1,6 +1,7 @@
-mod depfile;
+pub(crate) mod depfile;
 mod runner;
 
+use crate::buildlog::BuildLog;
 use crate::cache::{Cache, CacheConfig};
 use crate::error::ExecError;
 use crate::graph::{Graph, Node};
@@ -22,7 +23,7 @@ use tracing::{debug, info};
 /// This whitelist covers the most common compiler and linker environment
 /// variables. A full implementation may need to be configurable per-project.
 fn collect_relevant_env_vars() -> Vec<(&'static str, String)> {
-    const KEYS: [&str; 12] = [
+    const KEYS: [&str; 16] = [
         "CC",
         "CXX",
         "LD",
@@ -30,10 +31,14 @@ fn collect_relevant_env_vars() -> Vec<(&'static str, String)> {
         "RANLIB",
         "STRIP",
         "CFLAGS",
+        "CCFLAGS",
         "CXXFLAGS",
         "LDFLAGS",
         "CPPFLAGS",
         "RUSTFLAGS",
+        "ZERO_AR_DATE",
+        "MACOSX_DEPLOYMENT_TARGET",
+        "SDKROOT",
         "PATH",
     ];
     KEYS.iter()
@@ -228,7 +233,7 @@ impl BuildState {
             progress: AtomicUsize::new(0),
             total,
             pools: pool_sems,
-            job_semaphore: Arc::new(Semaphore::new(parallelism)),
+            job_semaphore: Arc::new(Semaphore::new(parallelism.max(1))),
             console_semaphore: Arc::new(Semaphore::new(1)),
             cache_hits: AtomicUsize::new(0),
             cache_misses: AtomicUsize::new(0),
@@ -388,18 +393,28 @@ impl Executor {
 
     /// Run the build for given targets
     pub fn run(&self, graph: &Graph, targets: &[&str]) -> Result<Stats, ExecError> {
+        self.run_with_log(graph, targets, None)
+    }
+
+    /// Run the build for given targets, checking and updating `.ninja_log` when supplied.
+    pub fn run_with_log(
+        &self,
+        graph: &Graph,
+        targets: &[&str],
+        log: Option<&mut BuildLog>,
+    ) -> Result<Stats, ExecError> {
         // Use configured runtime handle if available, otherwise create one
         if let Some(handle) = &self.config.runtime {
-            handle.block_on(self.run_async(graph, targets))
+            handle.block_on(self.run_async(graph, targets, log))
         } else {
             // Create a new runtime for this build
             let rt = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(self.config.parallelism.min(num_cpus::get()))
+                .worker_threads(self.config.parallelism.clamp(1, num_cpus::get().max(1)))
                 .enable_all()
                 .build()
                 .map_err(ExecError::SpawnError)?;
 
-            rt.block_on(self.run_async(graph, targets))
+            rt.block_on(self.run_async(graph, targets, log))
         }
     }
 
@@ -407,19 +422,24 @@ impl Executor {
     #[allow(clippy::type_complexity)]
     fn handle_task_result(
         result: Result<
-            Result<(String, bool, Option<String>), (String, ExecError)>,
+            Result<(Vec<String>, bool, Option<String>, u64, u64, u64), (String, ExecError)>,
             tokio::task::JoinError,
         >,
         cache: &Option<Cache>,
+        log: &mut Option<&mut BuildLog>,
     ) {
         match result {
-            Ok(Ok((path, executed, cache_key))) => {
-                // Store in cache if executed (not from cache)
+            Ok(Ok((outputs, executed, cache_key, command_hash, start_ms, end_ms))) => {
                 if executed {
                     if let (Some(c), Some(key)) = (cache, cache_key) {
-                        let outputs = vec![Path::new(&path)];
-                        if let Err(e) = c.store(&key, &outputs, "") {
-                            debug!("Failed to cache {}: {}", path, e);
+                        let out_paths: Vec<&Path> = outputs.iter().map(Path::new).collect();
+                        if let Err(e) = c.store(&key, &out_paths, "") {
+                            debug!("Failed to cache {:?}: {}", outputs, e);
+                        }
+                    }
+                    if let Some(build_log) = log.as_deref_mut() {
+                        for out in &outputs {
+                            build_log.record(out, command_hash, start_ms, end_ms);
                         }
                     }
                 }
@@ -437,7 +457,12 @@ impl Executor {
         }
     }
 
-    async fn run_async(&self, graph: &Graph, targets: &[&str]) -> Result<Stats, ExecError> {
+    async fn run_async(
+        &self,
+        graph: &Graph,
+        targets: &[&str],
+        mut log: Option<&mut BuildLog>,
+    ) -> Result<Stats, ExecError> {
         let start = Instant::now();
 
         // Get all nodes in topological order
@@ -451,24 +476,36 @@ impl Executor {
         // Dependencies precede their consumers. Propagate changes through
         // normal inputs only, but wait for order-only inputs when scheduling.
         for node in &topo_order {
-            let needs_it = node.needs_rebuild()
+            let cmd_changed = node.command.is_some()
+                && log
+                    .as_deref()
+                    .and_then(|l| l.get_command_hash(&node.path))
+                    .is_some_and(|logged| logged != node.command_hash);
+            let needs_it = cmd_changed
+                || node.needs_rebuild()
                 || node
                     .dirty_check_deps()
                     .iter()
                     .any(|d| needs_build.contains(d));
 
             if needs_it && !node.is_source {
-                needs_build.insert(node.path.clone());
-                if self.config.explain && node.needs_rebuild() {
+                for out in node.edge_outputs() {
+                    needs_build.insert(out.to_string());
+                }
+                if self.config.explain && (cmd_changed || node.needs_rebuild()) {
                     self.explain_rebuild(node);
                 }
             }
         }
 
-        // Collect nodes to build in order
+        // Collect unique build edges to execute (avoiding running multi-output
+        // edges once per output concurrently).
+        let mut seen_edges: HashSet<usize> = HashSet::new();
         let work: Vec<&Node> = topo_order
             .iter()
-            .filter(|n| needs_build.contains(&n.path))
+            .filter(|n| {
+                needs_build.contains(&n.path) && (n.edge_id == 0 || seen_edges.insert(n.edge_id))
+            })
             .copied()
             .collect();
 
@@ -550,6 +587,12 @@ impl Executor {
                 let state = state.clone();
                 let config = self.config.clone();
                 let path = node.path.clone();
+                let outputs: Vec<String> = node
+                    .edge_outputs()
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect();
+                let command_hash = node.command_hash;
                 let command = node.command.clone();
                 let description = node.description.clone();
                 let is_phony = node.is_phony;
@@ -564,11 +607,17 @@ impl Executor {
                 let env_refs: Vec<(&str, &str)> =
                     env_vars.iter().map(|(k, v)| (*k, v.as_str())).collect();
 
-                // Compute cache key
+                // Compute cache key (including discovered depfile headers when present)
                 let cache_key = if let (Some(cache), Some(cmd)) = (&self.cache, &command) {
                     if !is_phony {
+                        let mut owned_inputs: Vec<String> = deps.clone();
+                        if !depfile.is_empty() {
+                            if let Ok(parsed) = depfile::parse(&depfile) {
+                                owned_inputs.extend(parsed.deps);
+                            }
+                        }
                         let input_paths: Vec<_> =
-                            deps.iter().map(|d| Path::new(d.as_str())).collect();
+                            owned_inputs.iter().map(|d| Path::new(d.as_str())).collect();
                         match cache.action_key(cmd, &input_paths, &env_refs) {
                             Ok(key) => Some(key),
                             Err(e) => {
@@ -590,7 +639,9 @@ impl Executor {
                         match cache.restore(&entry) {
                             Ok(true) => {
                                 state.record_cache_hit();
-                                state.mark_completed(&path);
+                                for out in &outputs {
+                                    state.mark_completed(out);
+                                }
                                 restored = true;
                             }
                             Ok(false) => {
@@ -610,7 +661,9 @@ impl Executor {
                         OutputMode::Human => {
                             let desc = description.as_deref().unwrap_or("cached");
                             println!("[{}/{}] {} (cached)", idx, state.total, desc);
-                            let _ = std::io::stdout().flush();
+                            if let Err(e) = std::io::stdout().flush() {
+                                debug!("Failed to flush stdout: {}", e);
+                            }
                         }
                         OutputMode::Json => {
                             JsonEvent::CacheHit {
@@ -628,7 +681,9 @@ impl Executor {
                 }
 
                 // Not restored from cache; spawn task for execution
-                state.mark_ready(&path);
+                for out in &outputs {
+                    state.mark_ready(out);
+                }
 
                 let handle = tokio::spawn(async move {
                     // Acquire semaphore permit
@@ -637,7 +692,9 @@ impl Executor {
                         Ok(permit) => permit,
                         Err(e) => {
                             tracing::error!("Failed to acquire semaphore: {}", e);
-                            state.mark_failed(&path);
+                            for out in &outputs {
+                                state.mark_failed(out);
+                            }
                             return Err((
                                 path,
                                 ExecError::SpawnError(std::io::Error::other(format!(
@@ -648,15 +705,19 @@ impl Executor {
                         }
                     };
 
-                    state.mark_running(&path);
+                    for out in &outputs {
+                        state.mark_running(out);
+                    }
 
                     // Allocate thread ID for tracing
                     let tid = state.allocate_tid();
                     let trace_start = state.trace.timestamp();
+                    let start_ms = start.elapsed().as_millis() as u64;
                     let exec_start = Instant::now();
 
                     let result = execute_node_async(
                         &path,
+                        &outputs,
                         command.as_deref(),
                         description.as_deref(),
                         is_phony,
@@ -672,6 +733,7 @@ impl Executor {
 
                     // Record trace event
                     let duration_us = exec_start.elapsed().as_micros() as u64;
+                    let end_ms = start.elapsed().as_millis() as u64;
                     state.trace_complete(
                         &path,
                         trace_start,
@@ -683,11 +745,15 @@ impl Executor {
 
                     match result {
                         Ok(executed) => {
-                            state.mark_completed(&path);
-                            Ok((path, executed, cache_key))
+                            for out in &outputs {
+                                state.mark_completed(out);
+                            }
+                            Ok((outputs, executed, cache_key, command_hash, start_ms, end_ms))
                         }
                         Err(e) => {
-                            state.mark_failed(&path);
+                            for out in &outputs {
+                                state.mark_failed(out);
+                            }
                             Err((path, e))
                         }
                     }
@@ -706,14 +772,20 @@ impl Executor {
                 let (result, _idx, remaining) = futures::future::select_all(handles).await;
                 handles = remaining;
 
-                Self::handle_task_result(result, &self.cache);
+                Self::handle_task_result(result, &self.cache, &mut log);
             }
         }
 
         // Wait for remaining handles
         for handle in handles {
             let result = handle.await;
-            Self::handle_task_result(result, &self.cache);
+            Self::handle_task_result(result, &self.cache, &mut log);
+        }
+
+        if let Some(build_log) = log.as_deref() {
+            if let Err(e) = build_log.save() {
+                debug!("Failed to save .ninja_log: {}", e);
+            }
         }
 
         let fail_count = state.fail_count.load(Ordering::SeqCst);
@@ -814,6 +886,7 @@ impl Executor {
 #[allow(clippy::too_many_arguments)]
 async fn execute_node_async(
     path: &str,
+    outputs: &[String],
     command: Option<&str>,
     description: Option<&str>,
     is_phony: bool,
@@ -866,8 +939,22 @@ async fn execute_node_async(
         return Ok(false);
     }
 
+    // Ensure parent directories exist for all outputs (matching stock Ninja)
+    for out in outputs {
+        if let Some(parent) = Path::new(out).parent() {
+            if !parent.as_os_str().is_empty() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+        }
+    }
+
     // Write response file if needed
     if let (Some(rsp), Some(content)) = (rspfile, rspfile_content) {
+        if let Some(parent) = Path::new(rsp).parent() {
+            if !parent.as_os_str().is_empty() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+        }
         tokio::fs::write(rsp, content).await?;
     }
 
@@ -1020,5 +1107,113 @@ mod tests {
         });
         let stats = executor.run(&graph, &[&manifest.defaults[0]]).unwrap();
         assert_eq!(stats.finished, 3);
+    }
+
+    #[test]
+    fn multi_output_edge_runs_command_once_and_creates_parent_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().display().to_string().replace('$', "$$");
+        let manifest = crate::parser::parse(&format!(
+            "dir = {d}\n\
+             rule gen\n  command = sh -c 'echo x >> \"$dir/runs.txt\"; echo a > \"$dir/sub/a.out\"; echo b > \"$dir/sub/b.out\"'\n\
+             rule combine\n  command = sh -c 'cat \"$dir/sub/a.out\" \"$dir/sub/b.out\" > \"$dir/sub/final.out\"'\n\
+             build $dir/sub/a.out $dir/sub/b.out: gen\n\
+             build $dir/sub/final.out: combine $dir/sub/a.out $dir/sub/b.out\n\
+             default $dir/sub/final.out\n"
+        ))
+        .unwrap();
+        let graph = Graph::from_manifest(&manifest).unwrap();
+        let executor = Executor::new(Config {
+            cache_config: CacheConfig::disabled(),
+            ..Default::default()
+        });
+        let mut log = BuildLog::open(dir.path());
+        let stats = executor
+            .run_with_log(&graph, &[&manifest.defaults[0]], Some(&mut log))
+            .unwrap();
+        assert_eq!(stats.finished, 2);
+        let runs = std::fs::read_to_string(dir.path().join("runs.txt")).unwrap();
+        assert_eq!(
+            runs.lines().count(),
+            1,
+            "multi-output edge must execute once"
+        );
+        assert!(dir.path().join("sub/final.out").is_file());
+        assert!(dir.path().join(".ninja_log").is_file());
+    }
+
+    #[test]
+    fn depfile_header_and_command_hash_changes_trigger_rebuilds() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().display().to_string().replace('$', "$$");
+        let hdr = dir.path().join("foo.h");
+        let src = dir.path().join("foo.c");
+        let out = dir.path().join("foo.o");
+        let dep = dir.path().join("foo.o.d");
+        std::fs::write(&hdr, "#define X 1\n").unwrap();
+        std::fs::write(&src, "#include \"foo.h\"\n").unwrap();
+        let manifest_v1 = crate::parser::parse(&format!(
+            "dir = {d}\n\
+             rule cc\n  command = sh -c 'printf \"%s: %s %s\\n\" \"$dir/foo.o\" \"$dir/foo.c\" \"$dir/foo.h\" > \"$dir/foo.o.d\"; echo v1 > \"$dir/foo.o\"'\n  depfile = $out.d\n\
+             build $dir/foo.o: cc $dir/foo.c\n\
+             default $dir/foo.o\n"
+        ))
+        .unwrap();
+        let graph_v1 = Graph::from_manifest(&manifest_v1).unwrap();
+        let executor = Executor::new(Config {
+            cache_config: CacheConfig::disabled(),
+            ..Default::default()
+        });
+        let mut log = BuildLog::open(dir.path());
+        assert_eq!(
+            executor
+                .run_with_log(&graph_v1, &[&manifest_v1.defaults[0]], Some(&mut log))
+                .unwrap()
+                .finished,
+            1
+        );
+        let mut mcache = crate::buildlog::MtimeCache::new();
+        assert!(crate::buildlog::quick_uptodate_check(
+            &graph_v1,
+            &[&manifest_v1.defaults[0]],
+            &log,
+            &mut mcache
+        ));
+
+        // Modifying a command flag (without touching mtimes) must trigger rebuild via .ninja_log
+        let manifest_v2 = crate::parser::parse(&format!(
+            "dir = {d}\n\
+             rule cc\n  command = sh -c 'printf \"%s: %s %s\\n\" \"$dir/foo.o\" \"$dir/foo.c\" \"$dir/foo.h\" > \"$dir/foo.o.d\"; echo v2 > \"$dir/foo.o\"'\n  depfile = $out.d\n\
+             build $dir/foo.o: cc $dir/foo.c\n\
+             default $dir/foo.o\n"
+        ))
+        .unwrap();
+        let graph_v2 = Graph::from_manifest(&manifest_v2).unwrap();
+        let mut mcache2 = crate::buildlog::MtimeCache::new();
+        assert!(!crate::buildlog::quick_uptodate_check(
+            &graph_v2,
+            &[&manifest_v2.defaults[0]],
+            &log,
+            &mut mcache2
+        ));
+        assert_eq!(
+            executor
+                .run_with_log(&graph_v2, &[&manifest_v2.defaults[0]], Some(&mut log))
+                .unwrap()
+                .finished,
+            1
+        );
+        assert_eq!(std::fs::read_to_string(&out).unwrap().trim(), "v2");
+
+        // Removing a header listed in the depfile must invalidate up-to-date status
+        assert!(dep.is_file());
+        std::fs::remove_file(&hdr).unwrap();
+        let mut mcache3 = crate::buildlog::MtimeCache::new();
+        assert!(!crate::buildlog::quick_uptodate_check(
+            &graph_v2,
+            &[&manifest_v2.defaults[0]],
+            &log,
+            &mut mcache3
+        ));
     }
 }

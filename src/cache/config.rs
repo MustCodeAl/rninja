@@ -123,41 +123,48 @@ impl RemoteCacheConfig {
 
     /// Create from environment variables
     pub fn from_env() -> Self {
+        Self::from_env_with(&|k| std::env::var(k).ok())
+    }
+
+    fn from_env_with<F>(get_env: &F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         let mut config = Self::default();
 
-        if let Ok(server) = std::env::var("RNINJA_CACHE_REMOTE_SERVER") {
+        if let Some(server) = get_env("RNINJA_CACHE_REMOTE_SERVER") {
             config.server_addr = server;
         }
 
-        if let Ok(token) = std::env::var("RNINJA_CACHE_TOKEN") {
+        if let Some(token) = get_env("RNINJA_CACHE_TOKEN") {
             config.token = token;
         }
 
-        if let Ok(val) = std::env::var("RNINJA_CACHE_PUSH_POLICY") {
+        if let Some(val) = get_env("RNINJA_CACHE_PUSH_POLICY") {
             if let Some(policy) = PushPolicy::from_str(&val) {
                 config.push_policy = policy;
             }
         }
 
-        if let Ok(val) = std::env::var("RNINJA_CACHE_PULL_POLICY") {
+        if let Some(val) = get_env("RNINJA_CACHE_PULL_POLICY") {
             if let Some(policy) = PullPolicy::from_str(&val) {
                 config.pull_policy = policy;
             }
         }
 
-        if let Ok(val) = std::env::var("RNINJA_CACHE_CONNECT_TIMEOUT") {
+        if let Some(val) = get_env("RNINJA_CACHE_CONNECT_TIMEOUT") {
             if let Ok(secs) = val.parse::<u64>() {
                 config.connect_timeout = Duration::from_secs(secs);
             }
         }
 
-        if let Ok(val) = std::env::var("RNINJA_CACHE_REQUEST_TIMEOUT") {
+        if let Some(val) = get_env("RNINJA_CACHE_REQUEST_TIMEOUT") {
             if let Ok(secs) = val.parse::<u64>() {
                 config.request_timeout = Duration::from_secs(secs);
             }
         }
 
-        if let Ok(val) = std::env::var("RNINJA_CACHE_MAX_CONCURRENT") {
+        if let Some(val) = get_env("RNINJA_CACHE_MAX_CONCURRENT") {
             if let Ok(n) = val.parse::<usize>() {
                 config.max_concurrent = n;
             }
@@ -200,44 +207,67 @@ impl Default for CacheConfig {
     }
 }
 
+/// Returns true when `mbx` (mr-boxington) is actively intercepting C/C++
+/// compilations in this process tree via its compiler shims and cache socket.
+fn is_mbx_caching_active<F>(get_env: &F) -> bool
+where
+    F: Fn(&str) -> Option<String>,
+{
+    ["MBX_SOCKET", "MBX_CC_SHIM_COMPILERS", "MBX_EXEC_SESSION"]
+        .iter()
+        .any(|key| get_env(key).is_some_and(|v| !v.trim().is_empty()))
+}
+
 impl CacheConfig {
     /// Create config from environment variables
     pub fn from_env() -> Self {
+        Self::from_env_with(|k| std::env::var(k).ok())
+    }
+
+    /// Create config using a custom environment lookup (for deterministic testing).
+    pub(crate) fn from_env_with<F>(get_env: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         let mut config = Self::default();
 
         // RNINJA_CACHE_DIR - cache directory
-        if let Ok(dir) = std::env::var("RNINJA_CACHE_DIR") {
+        if let Some(dir) = get_env("RNINJA_CACHE_DIR") {
             config.cache_dir = PathBuf::from(dir);
         }
 
-        // RNINJA_CACHE_ENABLED - enable/disable caching
-        if let Ok(val) = std::env::var("RNINJA_CACHE_ENABLED") {
-            config.enabled = val != "0" && val.to_lowercase() != "false";
+        // RNINJA_CACHE_ENABLED - explicit override; otherwise defer to mbx when active
+        // to avoid double-caching, sled flock contention across parallel build scripts,
+        // and bypassing mbx's header-aware C/C++ shims.
+        if let Some(val) = get_env("RNINJA_CACHE_ENABLED") {
+            config.enabled = val != "0" && !val.eq_ignore_ascii_case("false");
+        } else if is_mbx_caching_active(&get_env) {
+            config.enabled = false;
         }
 
         // RNINJA_CACHE_MAX_AGE - max age in seconds
-        if let Ok(val) = std::env::var("RNINJA_CACHE_MAX_AGE") {
+        if let Some(val) = get_env("RNINJA_CACHE_MAX_AGE") {
             if let Ok(secs) = val.parse::<u64>() {
                 config.max_age = Some(Duration::from_secs(secs));
             }
         }
 
         // RNINJA_CACHE_MAX_SIZE - max size in bytes
-        if let Ok(val) = std::env::var("RNINJA_CACHE_MAX_SIZE") {
+        if let Some(val) = get_env("RNINJA_CACHE_MAX_SIZE") {
             if let Ok(bytes) = parse_size(&val) {
                 config.max_size = Some(bytes);
             }
         }
 
         // RNINJA_CACHE_MODE - cache mode (local, remote, auto)
-        if let Ok(val) = std::env::var("RNINJA_CACHE_MODE") {
+        if let Some(val) = get_env("RNINJA_CACHE_MODE") {
             if let Some(mode) = CacheMode::from_str(&val) {
                 config.mode = mode;
             }
         }
 
         // Load remote config from environment
-        config.remote = RemoteCacheConfig::from_env();
+        config.remote = RemoteCacheConfig::from_env_with(&get_env);
 
         // Auto-detect mode based on remote config
         if config.remote.is_configured() && config.mode == CacheMode::Local {
@@ -315,5 +345,42 @@ mod tests {
         assert_eq!(parse_size("1M"), Ok(1024 * 1024));
         assert_eq!(parse_size("1G"), Ok(1024 * 1024 * 1024));
         assert_eq!(parse_size("500M"), Ok(500 * 1024 * 1024));
+    }
+
+    #[test]
+    fn cache_defers_to_mbx_unless_explicitly_enabled() {
+        assert!(CacheConfig::from_env_with(|_| None).enabled);
+
+        assert!(
+            !CacheConfig::from_env_with(|k| {
+                (k == "MBX_SOCKET").then(|| "/tmp/mbx/cache-agent.sock".to_string())
+            })
+            .enabled
+        );
+        assert!(
+            !CacheConfig::from_env_with(|k| {
+                (k == "MBX_CC_SHIM_COMPILERS").then(|| r#"{"cc":"/usr/bin/cc"}"#.to_string())
+            })
+            .enabled
+        );
+        assert!(
+            !CacheConfig::from_env_with(|k| (k == "MBX_EXEC_SESSION").then(|| "1".to_string()))
+                .enabled
+        );
+
+        assert!(
+            CacheConfig::from_env_with(|k| match k {
+                "MBX_SOCKET" => Some("/tmp/mbx/cache-agent.sock".to_string()),
+                "RNINJA_CACHE_ENABLED" => Some("1".to_string()),
+                _ => None,
+            })
+            .enabled
+        );
+        assert!(
+            !CacheConfig::from_env_with(|k| {
+                (k == "RNINJA_CACHE_ENABLED").then(|| "false".to_string())
+            })
+            .enabled
+        );
     }
 }

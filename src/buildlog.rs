@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
-use tracing::warn;
+use tracing::{debug, warn};
 
 /// Entry in the build log
 #[derive(Debug, Clone)]
@@ -122,7 +122,7 @@ impl BuildLog {
 
     /// Save log to disk
     pub fn save(&self) -> std::io::Result<()> {
-        if !self.dirty.load(Ordering::Relaxed) && self.path.exists() {
+        if !self.dirty.load(Ordering::Relaxed) {
             return Ok(());
         }
 
@@ -265,7 +265,7 @@ pub fn get_mtime_ns(path: &Path) -> Option<u64> {
     let metadata = match std::fs::metadata(path) {
         Ok(m) => m,
         Err(e) => {
-            warn!("Failed to get metadata for {}: {}", path.display(), e);
+            debug!("Failed to get metadata for {}: {}", path.display(), e);
             return None;
         }
     };
@@ -362,6 +362,19 @@ fn quick_uptodate_check_sequential(
                 }
             }
         }
+
+        // Check discovered header dependencies from kept depfile if present
+        if !node.depfile.is_empty() {
+            if let Ok(parsed) = crate::executor::depfile::parse(&node.depfile) {
+                for dep in &parsed.deps {
+                    match mtime_cache.get(Path::new(dep.as_str())) {
+                        Some(dep_mtime) if dep_mtime > output_mtime => return false,
+                        None => return false,
+                        _ => {}
+                    }
+                }
+            }
+        }
     }
 
     true
@@ -411,6 +424,18 @@ fn quick_uptodate_check_parallel(
             if let Some(Some(dep_mtime)) = mtimes.get(dep.as_str()) {
                 if *dep_mtime > output_mtime {
                     return false;
+                }
+            }
+        }
+
+        if !node.depfile.is_empty() {
+            if let Ok(parsed) = crate::executor::depfile::parse(&node.depfile) {
+                for dep in &parsed.deps {
+                    match get_mtime_ns(Path::new(dep.as_str())) {
+                        Some(dep_mtime) if dep_mtime > output_mtime => return false,
+                        None => return false,
+                        _ => {}
+                    }
                 }
             }
         }

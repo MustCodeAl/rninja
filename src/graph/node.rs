@@ -31,11 +31,24 @@ pub struct Node {
     pub rspfile: Option<String>,
     /// Response file content
     pub rspfile_content: Option<String>,
+    /// Unique build edge identifier (`0` for source/synthetic nodes).
+    pub edge_id: usize,
+    /// All outputs produced by the same build edge (empty defaults to `[path]`).
+    pub all_outputs: Vec<String>,
 }
 
 impl Node {
     pub fn dirty_check_deps(&self) -> &[String] {
         &self.deps[..self.deps.len() - self.order_only_count]
+    }
+
+    /// All output paths produced by this node's build edge.
+    pub fn edge_outputs(&self) -> Vec<&str> {
+        if self.all_outputs.is_empty() {
+            vec![self.path.as_str()]
+        } else {
+            self.all_outputs.iter().map(String::as_str).collect()
+        }
     }
 
     /// Check if this node needs to be rebuilt
@@ -66,6 +79,19 @@ impl Node {
                 if let Ok(dep_mtime) = meta.modified() {
                     if dep_mtime > output_mtime {
                         return true;
+                    }
+                }
+            }
+        }
+
+        if !self.depfile.is_empty() {
+            if let Ok(parsed) = crate::executor::depfile::parse(&self.depfile) {
+                for dep in &parsed.deps {
+                    let dep_path = std::path::Path::new(dep);
+                    match dep_path.metadata().and_then(|m| m.modified()) {
+                        Ok(dep_mtime) if dep_mtime > output_mtime => return true,
+                        Err(_) => return true,
+                        _ => {}
                     }
                 }
             }

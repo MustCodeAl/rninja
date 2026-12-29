@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-28
+
 ### Added
 - `rninja-cached` reads server tokens from a file with `--tokens-file` / `RNINJA_SERVER_TOKENS_FILE` ([#29](https://github.com/neul-labs/rninja/pull/29)).
 - Daemon status reports persisted cache usage ([#32](https://github.com/neul-labs/rninja/pull/32)).
@@ -14,10 +16,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - In `--json` mode, fatal errors are emitted as a JSON error event ([#13](https://github.com/neul-labs/rninja/pull/13)).
 
 ### Changed
+- `--version` prints the bare Ninja compatibility version (`1.9.0`) so CMake and Meson version probes accept `rninja` as a drop-in Ninja binary; `--version -v` and `-t version` print `rninja <ver> (ninja 1.9.0)`.
+- Default build parallelism respects `MBX_SCHED_BUILD_SLOTS`, `MBX_SCHED_SLOTS`, and `CMAKE_BUILD_PARALLEL_LEVEL` when `-j` is omitted, and local caching automatically defers to `mbx` when an `mbx` C/C++ caching session (`MBX_SOCKET`, `MBX_CC_SHIM_COMPILERS`, or `MBX_EXEC_SESSION`) is active unless `RNINJA_CACHE_ENABLED` is explicitly set.
 - `-w` takes Ninja's warning flags (`dupbuild=err`, `phonycycle=err`, `list`, ...) instead of a log file path ([#31](https://github.com/neul-labs/rninja/pull/31)).
 - `-d` can be repeated, `-d list` is implemented, and unknown debug modes are rejected ([#19](https://github.com/neul-labs/rninja/pull/19)).
 
 ### Fixed
+- Multi-output build edges execute once per edge instead of spawning concurrent duplicate commands for each sibling output.
+- Output and response-file parent directories are created automatically before executing commands (matching stock Ninja for CMake/BoringSSL builds).
+- Incremental builds and `quick_uptodate_check` now honor discovered header dependencies in kept `.d` depfiles and persist/check command hashes in `.ninja_log`.
+- Relative `-C <dir>` builds open `.ninja_log` inside the changed build directory instead of `<dir>/<dir>/.ninja_log`, and `-j 0` no longer stalls the job semaphore or panics the Tokio runtime.
 - README lists the real `RNINJA_CACHE_*` environment variables.
 - Dependent commands wait for rebuilt inputs before they are scheduled; order-only inputs no longer trigger rebuilds ([#38](https://github.com/neul-labs/rninja/pull/38)).
 - Escaped Ninja paths are parsed correctly and Windows command quoting is preserved, fixing CMake-generated Windows builds ([#34](https://github.com/neul-labs/rninja/pull/34)).

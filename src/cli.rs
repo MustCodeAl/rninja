@@ -2,10 +2,21 @@ use clap::Parser;
 
 use crate::graph::{DupeEdgeAction, GraphOptions};
 
+/// Highest Ninja manifest version whose features `rninja` implements.
+///
+/// Satisfies CMake (`>= 1.3`, `console` pool `>= 1.5`) and Meson (`>= 1.8.2`)
+/// without advertising unsupported Ninja 1.10+ (`dyndep`) or 1.11+ (`|@`
+/// validations) features.
+pub const NINJA_COMPAT_VERSION: &str = "1.9.0";
+
 /// rninja - a drop-in replacement for Ninja with caching
 #[derive(Parser, Debug)]
-#[command(name = "rninja", version, about)]
+#[command(name = "rninja", disable_version_flag = true, about)]
 pub struct Cli {
+    /// Print Ninja compatibility version (combine with -v for rninja version)
+    #[arg(long = "version")]
+    pub version: bool,
+
     /// Change to DIR before doing anything else
     #[arg(short = 'C', long = "dir", value_name = "DIR")]
     pub dir: Option<std::path::PathBuf>,
@@ -179,6 +190,49 @@ impl Cli {
     pub fn stats(&self) -> bool {
         self.debug_mode("stats")
     }
+
+    /// Format version output for `--version` (or `--version -v`).
+    pub fn version_output(&self) -> String {
+        if self.verbose {
+            format!(
+                "rninja {} (ninja {})\n",
+                env!("CARGO_PKG_VERSION"),
+                NINJA_COMPAT_VERSION
+            )
+        } else {
+            format!("{}\n", NINJA_COMPAT_VERSION)
+        }
+    }
+
+    /// Resolve effective job parallelism honoring `-j`, `mbx` scheduler slots,
+    /// and `CMAKE_BUILD_PARALLEL_LEVEL`.
+    pub fn effective_parallelism(&self) -> usize {
+        resolve_parallelism(self.jobs, |k| std::env::var(k).ok(), num_cpus::get())
+    }
+}
+
+/// Parse a positive job count from an optional environment variable value.
+fn parse_positive_jobs(val: Option<String>) -> Option<usize> {
+    val.and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+}
+
+/// Resolve build parallelism from `-j`, `mbx` scheduler slots, CMake env, or CPU count.
+pub(crate) fn resolve_parallelism<F>(cli_jobs: Option<usize>, get_env: F, cpu_count: usize) -> usize
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let cpus = cpu_count.max(1);
+    let mbx_slots = parse_positive_jobs(get_env("MBX_SCHED_BUILD_SLOTS"))
+        .or_else(|| parse_positive_jobs(get_env("MBX_SCHED_SLOTS")));
+
+    match cli_jobs {
+        Some(0) => mbx_slots.unwrap_or_else(|| cpus.saturating_mul(4)),
+        Some(n) => n,
+        None => mbx_slots
+            .or_else(|| parse_positive_jobs(get_env("CMAKE_BUILD_PARALLEL_LEVEL")))
+            .unwrap_or(cpus),
+    }
 }
 
 #[cfg(test)]
@@ -329,5 +383,90 @@ mod tests {
             .warning_request()
             .unwrap_err();
         assert!(err.contains("'phonycycle=warn'"), "{err}");
+    }
+
+    #[test]
+    fn version_flag_prints_bare_ninja_compat_version() {
+        let cli = parse(&["--version"]);
+        assert!(cli.version);
+        assert_eq!(cli.version_output(), format!("{NINJA_COMPAT_VERSION}\n"));
+    }
+
+    #[test]
+    fn version_flag_with_verbose_includes_rninja_version() {
+        let cli = parse(&["--version", "-v"]);
+        assert!(cli.version);
+        assert!(cli.verbose);
+        assert_eq!(
+            cli.version_output(),
+            format!(
+                "rninja {} (ninja {NINJA_COMPAT_VERSION})\n",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
+    }
+
+    #[test]
+    fn parallelism_honors_explicit_jobs_over_env() {
+        let env = |k: &str| match k {
+            "MBX_SCHED_BUILD_SLOTS" => Some("6".to_string()),
+            "CMAKE_BUILD_PARALLEL_LEVEL" => Some("4".to_string()),
+            _ => None,
+        };
+        assert_eq!(resolve_parallelism(Some(3), env, 8), 3);
+    }
+
+    #[test]
+    fn parallelism_prefers_mbx_build_slots_then_slots_then_cmake() {
+        assert_eq!(
+            resolve_parallelism(
+                None,
+                |k| match k {
+                    "MBX_SCHED_BUILD_SLOTS" => Some("5".to_string()),
+                    "MBX_SCHED_SLOTS" => Some("6".to_string()),
+                    "CMAKE_BUILD_PARALLEL_LEVEL" => Some("7".to_string()),
+                    _ => None,
+                },
+                8,
+            ),
+            5
+        );
+        assert_eq!(
+            resolve_parallelism(
+                None,
+                |k| match k {
+                    "MBX_SCHED_SLOTS" => Some("6".to_string()),
+                    "CMAKE_BUILD_PARALLEL_LEVEL" => Some("7".to_string()),
+                    _ => None,
+                },
+                8,
+            ),
+            6
+        );
+        assert_eq!(
+            resolve_parallelism(
+                None,
+                |k| match k {
+                    "CMAKE_BUILD_PARALLEL_LEVEL" => Some("4".to_string()),
+                    _ => None,
+                },
+                8,
+            ),
+            4
+        );
+        assert_eq!(resolve_parallelism(None, |_| None, 8), 8);
+    }
+
+    #[test]
+    fn zero_jobs_never_deadlocks_and_respects_mbx_slots() {
+        assert_eq!(
+            resolve_parallelism(
+                Some(0),
+                |k| (k == "MBX_SCHED_BUILD_SLOTS").then(|| "6".to_string()),
+                8,
+            ),
+            6
+        );
+        assert!(resolve_parallelism(Some(0), |_| None, 8) >= 8);
     }
 }

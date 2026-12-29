@@ -194,6 +194,7 @@ jobs:
 
   publish-npm:
     name: Publish to NPM
+    if: github.repository == 'neul-labs/rninja'
     needs: create-release
     runs-on: ubuntu-latest
     environment: npm
@@ -239,6 +240,7 @@ jobs:
 
   update-homebrew-tap:
     name: Update Homebrew Tap
+    if: github.repository == 'neul-labs/rninja'
     needs: create-release
     runs-on: ubuntu-latest
     environment: homebrew-tap
@@ -300,6 +302,7 @@ jobs:
 
   publish-pypi:
     name: Publish to PyPI
+    if: github.repository == 'neul-labs/rninja'
     needs: create-release
     runs-on: ubuntu-latest
     environment: pypi

@@ -81,7 +81,8 @@ impl Graph {
         };
 
         // First pass: create nodes for all build outputs
-        for build in &manifest.builds {
+        for (edge_idx, build) in manifest.builds.iter().enumerate() {
+            let edge_id = edge_idx + 1;
             // Positions (in all_outputs() order) of outputs that an earlier
             // edge, or an earlier position in this edge, already produces.
             let mut seen = HashSet::new();
@@ -136,9 +137,10 @@ impl Graph {
             // Pre-compute command hash for fast up-to-date checking
             let command_hash = command.as_ref().map(|c| hash_command(c)).unwrap_or(0);
 
-            for output in build.all_outputs() {
+            let all_outputs: Vec<String> = build.all_outputs().map(str::to_string).collect();
+            for output in &all_outputs {
                 let node = Node {
-                    path: output.to_string(),
+                    path: output.clone(),
                     command: command.clone(),
                     command_hash,
                     description: description.clone(),
@@ -153,9 +155,11 @@ impl Graph {
                     generator: rule.map(|r| r.generator).unwrap_or(false),
                     rspfile: rspfile.clone(),
                     rspfile_content: rspfile_content.clone(),
+                    edge_id,
+                    all_outputs: all_outputs.clone(),
                 };
 
-                graph.nodes.insert(output.to_string(), node);
+                graph.nodes.insert(output.clone(), node);
             }
         }
 

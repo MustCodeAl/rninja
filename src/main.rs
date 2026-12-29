@@ -34,6 +34,11 @@ fn main() -> Result<()> {
 
     let cli = Cli::parse();
 
+    if cli.version {
+        print!("{}", cli.version_output());
+        return Ok(());
+    }
+
     match cli.debug_request() {
         Ok(cli::DebugRequest::List) => {
             print!("{}", cli::debug_modes_list());
@@ -79,7 +84,7 @@ fn main() -> Result<()> {
 fn fatal_error_event(err: &anyhow::Error) -> String {
     let message = format!("{:#}", err);
     serde_json::to_string(&output::JsonEvent::Error { message: &message })
-        .expect("serializing a JSON error event cannot fail")
+        .unwrap_or_else(|_| format!("{{\"type\":\"error\",\"message\":{:?}}}", message))
 }
 
 /// Build the graph with the options from `-w` and print its warnings to
@@ -93,13 +98,11 @@ fn load_graph(manifest: &parser::Manifest, options: graph::GraphOptions) -> Resu
 }
 
 fn run_build(cli: &Cli, graph_options: graph::GraphOptions) -> Result<()> {
-    // Change to build directory if specified
-    let build_dir = if let Some(dir) = &cli.dir {
+    // Change to build directory if specified; once chdir succeeds, `.` is the build dir.
+    if let Some(dir) = &cli.dir {
         std::env::set_current_dir(dir)?;
-        std::path::Path::new(dir)
-    } else {
-        std::path::Path::new(".")
-    };
+    }
+    let build_dir = std::path::Path::new(".");
 
     // Parse the build file
     let build_file = cli.file.as_deref().unwrap_or("build.ninja");
@@ -121,7 +124,7 @@ fn run_build(cli: &Cli, graph_options: graph::GraphOptions) -> Result<()> {
     }
 
     // Fast path: check if everything is up-to-date without creating executor
-    let log = buildlog::BuildLog::open(build_dir);
+    let mut log = buildlog::BuildLog::open(build_dir);
     let mut mtime_cache = buildlog::MtimeCache::new();
 
     if buildlog::quick_uptodate_check(&graph, &targets, &log, &mut mtime_cache) {
@@ -142,7 +145,7 @@ fn run_build(cli: &Cli, graph_options: graph::GraphOptions) -> Result<()> {
 
     // Create executor and run
     let executor = executor::Executor::new(executor::Config {
-        parallelism: cli.jobs.unwrap_or_else(num_cpus::get),
+        parallelism: cli.effective_parallelism(),
         dry_run: cli.dry_run,
         verbose: cli.verbose,
         keep_going: cli.keep_going,
@@ -154,7 +157,7 @@ fn run_build(cli: &Cli, graph_options: graph::GraphOptions) -> Result<()> {
         runtime: None,
     });
 
-    executor.run(&graph, &targets)?;
+    executor.run_with_log(&graph, &targets, Some(&mut log))?;
 
     Ok(())
 }
@@ -180,6 +183,24 @@ fn run_tool(tool: &str, cli: &Cli, graph_options: graph::GraphOptions) -> Result
             println!("    restat       restat all outputs in the build log");
             println!("    rules        list all rules");
             println!("    targets      list targets by their rule or depth in the DAG");
+            println!("    version      print rninja and Ninja compatibility versions");
+        }
+        "version" => {
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "rninja": env!("CARGO_PKG_VERSION"),
+                        "ninja_compat": cli::NINJA_COMPAT_VERSION,
+                    })
+                );
+            } else {
+                println!(
+                    "rninja {} (ninja {})",
+                    env!("CARGO_PKG_VERSION"),
+                    cli::NINJA_COMPAT_VERSION
+                );
+            }
         }
         "cache-stats" => {
             use crate::admin::run_cache_stats;
